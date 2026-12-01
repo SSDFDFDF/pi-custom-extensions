@@ -8,9 +8,9 @@
   "license": "MIT",
   "scripts": {
     "test": "node --experimental-strip-types --test test/*.test.mjs",
-    "check": "node --experimental-strip-types --check src/index.ts && node --experimental-strip-types --check src/parse.ts"
+    "check": "node --experimental-strip-types --check index.ts && node --experimental-strip-types --check parse.ts"
   },
   "pi": {
-    "extensions": ["./src/index.ts"]
+    "extensions": ["./index.ts"]
   }
 }

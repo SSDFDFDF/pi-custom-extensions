@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { forgetSession, installSessionRegistry, resolveSession } from "../src/session-registry.ts";
-import { beginSoftAbort, installSoftAbortPatch } from "../src/soft-abort.ts";
+import { forgetSession, installSessionRegistry, resolveSession } from "../session-registry.ts";
+import { beginSoftAbort, installSoftAbortPatch } from "../soft-abort.ts";
 
 function makeClass() {
 	return class Session {

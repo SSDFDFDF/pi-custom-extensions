@@ -14,7 +14,7 @@ describe("progress draft", () => {
   it("formats tool lines compactly", () => {
     const line = formatToolProgressLine(
       "read",
-      { path: "/home/xjc/projects/pi-channels/packages/core/src/runtime.ts" },
+      { path: "/home/xjc/projects/pi-channels/packages/core/runtime.ts" },
       100,
     );
     assert.match(line, /^📖 read:/);

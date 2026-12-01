@@ -19,7 +19,8 @@ noise as it works instead of waiting for a summary to swallow the whole thread.
 Pi discovers `~/.pi/agent/extensions/<dir>/index.ts` and directories whose
 `package.json` declares a `pi.extensions` entry. This extension has **neither**
 on purpose, so a normal `pi` session does not load it: no tool in the prompt, no
-command, no handlers, no tokens spent.
+command, no handlers, no tokens spent. Sources live directly in this extension
+directory alongside the opt-in entry `extension.ts`.
 
 Enable it when you want it:
 

@@ -7,7 +7,7 @@ import {
 	parseModelKey,
 	parseModelList,
 	pickNextModelKey,
-} from "../src/model-rotation.ts";
+} from "../model-rotation.ts";
 
 test("parseModelKey splits provider from id", () => {
 	assert.deepEqual(parseModelKey("openai/gpt-4o"), { provider: "openai", id: "gpt-4o" });

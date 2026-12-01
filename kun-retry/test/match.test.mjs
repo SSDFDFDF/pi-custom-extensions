@@ -7,7 +7,7 @@ import {
 	matchesStatusCode,
 	neutralizeNonRetryable,
 	RETRYABLE_HINT,
-} from "../src/match.ts";
+} from "../match.ts";
 
 test("matches 403 token forms", () => {
 	assert.equal(matchesStatusCode("HTTP 403 Forbidden", 403), true);

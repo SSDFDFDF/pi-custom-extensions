@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { load } from "./load.mjs";
 
 const { REWRITE_SERVICE_KEY, createRewritingStreamFn, resolveMimicService, activeMimicProfile } =
-	await load("../src/mimic.ts");
+	await load("../mimic.ts");
 
 const MODEL = { provider: "custom-x", api: "openai-completions", id: "cheap-flash" };
 

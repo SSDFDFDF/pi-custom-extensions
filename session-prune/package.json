@@ -16,7 +16,7 @@
 	"license": "MIT",
 	"scripts": {
 		"test": "node test/run.mjs",
-		"check": "node --experimental-strip-types --check src/config.ts && node --experimental-strip-types --check src/dsl.ts && node --experimental-strip-types --check src/format.ts && node --experimental-strip-types --check src/ops.ts && node --experimental-strip-types --check src/plan.ts && node --experimental-strip-types --check src/preview.ts && node --experimental-strip-types --check src/rows.ts && node --experimental-strip-types --check extension.ts",
+		"check": "node --experimental-strip-types --check config.ts && node --experimental-strip-types --check dsl.ts && node --experimental-strip-types --check format.ts && node --experimental-strip-types --check ops.ts && node --experimental-strip-types --check plan.ts && node --experimental-strip-types --check preview.ts && node --experimental-strip-types --check rows.ts && node --experimental-strip-types --check extension.ts",
 		"typecheck": "tsc -p tsconfig.json"
 	}
 }

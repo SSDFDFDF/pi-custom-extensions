@@ -13,7 +13,7 @@ import test from "node:test";
 import { SessionManager, load } from "./load.mjs";
 
 const { default: install } = await load("../extension.ts");
-const { readLedger } = await load("../src/ops.ts");
+const { readLedger } = await load("../ops.ts");
 
 const PRUNE_CALL_ID = "call-prune";
 

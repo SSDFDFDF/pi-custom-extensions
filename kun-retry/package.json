@@ -8,9 +8,9 @@
   "license": "MIT",
   "scripts": {
     "test": "node --experimental-strip-types --test test/*.test.mjs",
-    "check": "node --experimental-strip-types --check src/index.ts && node --experimental-strip-types --check src/config.ts && node --experimental-strip-types --check src/match.ts && node --experimental-strip-types --check src/retry-patch.ts && node --experimental-strip-types --check src/settings-bridge.ts && node --experimental-strip-types --check src/soft-abort.ts && node --experimental-strip-types --check src/model-rotation.ts && node --experimental-strip-types --check src/session-registry.ts && node --experimental-strip-types --check src/status.ts && node --experimental-strip-types --check src/watchdog.ts && node --experimental-strip-types --check src/diagnostics.ts"
+    "check": "node --experimental-strip-types --check index.ts && node --experimental-strip-types --check config.ts && node --experimental-strip-types --check match.ts && node --experimental-strip-types --check retry-patch.ts && node --experimental-strip-types --check settings-bridge.ts && node --experimental-strip-types --check soft-abort.ts && node --experimental-strip-types --check model-rotation.ts && node --experimental-strip-types --check session-registry.ts && node --experimental-strip-types --check status.ts && node --experimental-strip-types --check watchdog.ts && node --experimental-strip-types --check diagnostics.ts"
   },
   "pi": {
-    "extensions": ["./src/index.ts"]
+    "extensions": ["./index.ts"]
   }
 }

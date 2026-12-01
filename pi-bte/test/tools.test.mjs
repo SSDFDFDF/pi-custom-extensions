@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { BteStore } from "../src/store.ts";
-import { registerTools } from "../src/tools.ts";
+import { BteStore } from "../store.ts";
+import { registerTools } from "../tools.ts";
 
 function captureTools() {
 	const tools = new Map();

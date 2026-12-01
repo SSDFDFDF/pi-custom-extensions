@@ -12,13 +12,13 @@
   ],
   "license": "MIT",
   "scripts": {
-    "test": "node --experimental-strip-types --test src/*.test.ts",
-    "check": "node --experimental-strip-types --check src/index.ts && node --experimental-strip-types --check src/config.ts && node --experimental-strip-types --check src/codex-identity.ts && node --experimental-strip-types --check src/codex-lite.ts && node --experimental-strip-types --check src/claude-identity.ts && node --experimental-strip-types --check src/claude-body.ts && node --experimental-strip-types --check src/fs-util.ts && node --experimental-strip-types --check src/ids.ts && node --experimental-strip-types --check src/system-prompt.ts && node --experimental-strip-types --check src/update.ts && node --experimental-strip-types --check src/headers.ts && node --experimental-strip-types --check src/claude-cc-body-fix.ts && node --experimental-strip-types --check src/provider-wrap.ts && node --experimental-strip-types --check src/rewrite-service.ts",
-    "test:service": "node --test src/rewrite-service.test.mjs"
+    "test": "node --experimental-strip-types --test *.test.ts",
+    "check": "node --experimental-strip-types --check index.ts && node --experimental-strip-types --check config.ts && node --experimental-strip-types --check codex-identity.ts && node --experimental-strip-types --check codex-lite.ts && node --experimental-strip-types --check claude-identity.ts && node --experimental-strip-types --check claude-body.ts && node --experimental-strip-types --check fs-util.ts && node --experimental-strip-types --check ids.ts && node --experimental-strip-types --check system-prompt.ts && node --experimental-strip-types --check update.ts && node --experimental-strip-types --check headers.ts && node --experimental-strip-types --check claude-cc-body-fix.ts && node --experimental-strip-types --check provider-wrap.ts && node --experimental-strip-types --check rewrite-service.ts",
+    "test:service": "node --test rewrite-service.test.mjs"
   },
   "pi": {
     "extensions": [
-      "./src/index.ts"
+      "./index.ts"
     ]
   }
 }

@@ -7,7 +7,7 @@ import {
   toQqbotPlainText,
   usesQqbotMarkdown,
 } from "./render.ts";
-import type { RenderPolicy } from "../../core/src/index.ts";
+import type { RenderPolicy } from "../core/index.ts";
 
 const plain: RenderPolicy = {
   finalFormat: "plain",

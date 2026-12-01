@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import sessionErrorClean from "../index.ts";
-import { RESPONSES_APIS, sanitizeResponsesPayload } from "../src/sanitize.ts";
+import { RESPONSES_APIS, sanitizeResponsesPayload } from "../sanitize.ts";
 
 function fixture() {
 	return {

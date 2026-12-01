@@ -341,7 +341,7 @@ export const DEFAULT_CONFIG: MimicConfig = {
 const CONFIG_FILE_NAME = "client-mimic.config.json";
 
 export function packageRootFromUrl(importMetaUrl: string): string {
-	return dirname(dirname(fileURLToPath(importMetaUrl)));
+	return dirname(fileURLToPath(importMetaUrl));
 }
 
 export function agentDir(): string {

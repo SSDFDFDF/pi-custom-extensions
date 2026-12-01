@@ -8,9 +8,9 @@
 	"license": "MIT",
 	"scripts": {
 		"test": "node --test test/run.cjs",
-		"check": "node --experimental-strip-types --check src/clean.ts && node --experimental-strip-types --check src/config.ts && node --experimental-strip-types --check src/sanitize.ts && node --experimental-strip-types --check src/index.ts"
+		"check": "node --experimental-strip-types --check clean.ts && node --experimental-strip-types --check config.ts && node --experimental-strip-types --check sanitize.ts && node --experimental-strip-types --check index.ts"
 	},
 	"pi": {
-		"extensions": ["./src/index.ts"]
+		"extensions": ["./index.ts"]
 	}
 }

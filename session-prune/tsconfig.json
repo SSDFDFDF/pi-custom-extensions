@@ -15,7 +15,6 @@
 		"noUnusedParameters": true
 	},
 	"include": [
-		"extension.ts",
-		"src/**/*.ts"
+		"*.ts"
 	]
 }

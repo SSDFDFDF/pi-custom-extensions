@@ -9,7 +9,7 @@
  *
  * 解决方式：client-mimic 把同一套改写逻辑发布成进程级服务
  * （`Symbol.for("pi.client-mimic.rewrite-service")`，见其
- * `src/rewrite-service.ts`），本模块解析该服务，在压缩请求上按与普通回合
+ * `rewrite-service.ts`），本模块解析该服务，在压缩请求上按与普通回合
  * 相同的顺序执行 header 改写 + payload 改写，再委托给上游 streamSimple。
  *
  * 契约与降级：
@@ -22,7 +22,7 @@
 /** 与 client-mimic 共享的进程级服务键。字符串必须两端一致。 */
 export const REWRITE_SERVICE_KEY = Symbol.for("pi.client-mimic.rewrite-service");
 
-/** 兼容的契约版本（见 client-mimic/src/rewrite-service.ts）。 */
+/** 兼容的契约版本（见 client-mimic/rewrite-service.ts）。 */
 const SUPPORTED_SERVICE_VERSION = 1;
 
 export interface MimicModelInfo {

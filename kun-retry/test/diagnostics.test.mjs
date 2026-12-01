@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createRetryDiagnostics } from "../src/diagnostics.ts";
+import { createRetryDiagnostics } from "../diagnostics.ts";
 
 test("trace defaults off while in-memory diagnostics record generated timestamps", () => {
 	const persisted = [];

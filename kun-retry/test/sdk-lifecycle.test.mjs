@@ -99,11 +99,11 @@ test("kun-retry: complete offline SDK lifecycle", { timeout: 30_000 }, async (t)
 	const { AgentSession, createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager } = await import(sdkUrl);
 	const { createAssistantMessageEventStream } = await import(resolveSdkCompat(sdkUrl));
 	const originalAbort = AgentSession.prototype.abort;
-	const { default: kunRetry } = await import("../src/index.ts");
-	const { DEFAULT_CONFIG, saveConfig } = await import("../src/config.ts");
-	const { installSessionRegistry, registerSession, resolveSession, forgetSession } = await import("../src/session-registry.ts");
-	const { installConstantDelayPatch } = await import("../src/retry-patch.ts");
-	const { beginSoftAbort, canSoftAbort } = await import("../src/soft-abort.ts");
+	const { default: kunRetry } = await import("../index.ts");
+	const { DEFAULT_CONFIG, saveConfig } = await import("../config.ts");
+	const { installSessionRegistry, registerSession, resolveSession, forgetSession } = await import("../session-registry.ts");
+	const { installConstantDelayPatch } = await import("../retry-patch.ts");
+	const { beginSoftAbort, canSoftAbort } = await import("../soft-abort.ts");
 
 	function assistant(model, stopReason = "stop", text = "local synthetic success") {
 		return {

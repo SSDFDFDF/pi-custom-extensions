@@ -11,7 +11,7 @@ import {
 	planClean,
 	serializeEntries,
 	verifyParentChain,
-} from "../src/clean.ts";
+} from "../clean.ts";
 
 function headerLine(id = "sess-1") {
 	return JSON.stringify({ type: "session", version: 3, id, timestamp: "2026-09-14T00:00:00.000Z", cwd: "/tmp" });

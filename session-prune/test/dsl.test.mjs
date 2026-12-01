@@ -7,7 +7,7 @@ import test from "node:test";
 
 import { load } from "./load.mjs";
 
-const { parseSelector } = await load("../src/dsl.ts");
+const { parseSelector } = await load("../dsl.ts");
 
 test("ids, rows and ranges", () => {
 	assert.deepEqual(parseSelector(["id:abc123,def"]), { entryIds: ["abc123", "def"] });

@@ -14,7 +14,7 @@
   ],
   "license": "MIT",
   "pi": {
-    "extensions": ["./src/index.ts"]
+    "extensions": ["./index.ts"]
   },
   "scripts": {
     "test": "node --experimental-strip-types --test ./test/*.test.mjs"

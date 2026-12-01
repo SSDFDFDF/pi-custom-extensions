@@ -9,8 +9,8 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { basename, extname, join } from "node:path";
 import { randomUUID } from "node:crypto";
 
-import type { AttachmentKind, ChannelAttachment } from "../../core/src/index.ts";
-import { guessMimeFromName } from "../../core/src/index.ts";
+import type { AttachmentKind, ChannelAttachment } from "../core/index.ts";
+import { guessMimeFromName } from "../core/index.ts";
 
 /** Official file_type: 1 image, 2 video, 3 voice, 4 file */
 export type QqbotFileType = 1 | 2 | 3 | 4;

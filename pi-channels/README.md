@@ -14,6 +14,10 @@ Adapters: **Telegram** + **QQ Bot** (C2C). Core does not know Bot API types.
 | `@kun/pi-channels-qqbot` | QQ Bot Gateway WS + passive C2C replies |
 | `@kun/pi-channels` | Pi extension (`/channel-*`) |
 
+Source files and tests live directly in each `packages/<name>/` directory.
+The root `index.ts` forwards to the implementation in `packages/extension/index.ts`;
+each subpackage exports its own `./index.ts`.
+
 ## Config
 
 Only `~/.pi/agent/channels.json`:

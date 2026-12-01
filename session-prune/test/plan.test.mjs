@@ -7,7 +7,7 @@ import test from "node:test";
 
 import { load } from "./load.mjs";
 
-const { planPrune, selectRows, stripToolCalls } = await load("../src/plan.ts");
+const { planPrune, selectRows, stripToolCalls } = await load("../plan.ts");
 
 let nextId = 0;
 

@@ -145,6 +145,8 @@ Config: `~/.pi/agent/pi-bte.config.json`
 
 ## Install
 
+Sources live directly in this extension directory; `package.json` declares `./index.ts` as the `pi.extensions` entry.
+
 ```bash
 cd ~/.pi/agent/extensions/pi-bte
 npm install

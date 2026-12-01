@@ -19,23 +19,23 @@ service's client checks.
 
 ## Architecture
 
-Entry: `package.json` → `pi.extensions: ["./src/index.ts"]` (the only entry;
-no root `index.ts` shim).
+Entry: `package.json` → `pi.extensions: ["./index.ts"]`. The root `index.ts`
+contains the extension implementation.
 
 ```
-src/
-  index.ts                 # pi hooks + /mimic commands only
-  config.ts                # profiles, config load/save, resolveTemplate
-  codex-identity.ts        # Codex session/thread/window/turn + store + body inject
-  claude-identity.ts       # Claude session v4 + device_id
-  claude-body.ts           # Claude metadata.user_id + billing system + beta merge
-  fs-util.ts               # atomic write + exclusive lockfile
-  ids.ts                   # shared UUID helpers
-  *.test.ts                # unit tests (node:test)
-  headers.ts               # shared hook/wrapper header rewrite
-  provider-wrap.ts         # live per-request Claude wrapper options
-  system-prompt.ts         # neutral / file prompt modes
-  update.ts                # /mimic update via npm registry
+index.ts                 # pi hooks + /mimic commands only
+config.ts                # profiles, config load/save, resolveTemplate
+codex-identity.ts         # Codex session/thread/window/turn + store + body inject
+claude-identity.ts        # Claude session v4 + device_id
+claude-body.ts            # Claude metadata.user_id + billing system + beta merge
+fs-util.ts               # atomic write + exclusive lockfile
+ids.ts                   # shared UUID helpers
+*.test.ts                # unit tests (node:test)
+rewrite-service.test.mjs  # shared rewrite-service contract tests
+headers.ts               # shared hook/wrapper header rewrite
+provider-wrap.ts         # live per-request Claude wrapper options
+system-prompt.ts         # neutral / file prompt modes
+update.ts                # /mimic update via npm registry
 prompts/
   codex.md
   claude-code.md
@@ -47,7 +47,7 @@ prompts/
 | `claude-identity.ts` / `claude-body.ts` | Claude session/device + body helpers |
 | `fs-util.ts` | Atomic write + cross-process lock (`.lock` via `O_EXCL`) |
 | `config.ts` | Profile schema, defaults, placeholder resolution |
-| `index.ts` (`src/`) | Wire `pi.on(...)` and commands only |
+| `index.ts` | Wire `pi.on(...)` and commands only |
 
 Identity stores use **atomic write** and **exclusive lockfiles** (with merge-on-write
 for the Codex identity map) so parallel pi/subagent processes are less likely to
@@ -473,6 +473,6 @@ A/B one field at a time. Common hard gates: non-empty Claude-shaped `system`,
 | `~/.pi/agent/client-mimic.config.json` | live config |
 | `~/.pi/agent/client-mimic.sessions.json` | unified conversation identity map (Codex + Claude) |
 | `extensions/client-mimic/config.example.json` | tracked template |
-| `src/index.ts` / `src/config.ts` / `src/codex-identity.ts` | hooks + identity |
+| `index.ts` / `config.ts` / `codex-identity.ts` | hooks + identity |
 | `prompts/claude-code.md` / `prompts/codex.md` | seed system prompts |
 | `~/.pi/agent/models.json` | provider endpoint / key |

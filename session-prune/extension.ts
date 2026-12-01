@@ -22,9 +22,9 @@
 import { StringEnum, Type } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext, SessionBoundaryDraft } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
-import { ensureConfigFile, formatConfigSummary, loadConfig, type SessionPruneConfig } from "./src/config.ts";
-import { SELECTOR_HELP, parseSelector } from "./src/dsl.ts";
-import { formatListing, formatPlan, formatStatus, markerForPlan } from "./src/format.ts";
+import { ensureConfigFile, formatConfigSummary, loadConfig, type SessionPruneConfig } from "./config.ts";
+import { SELECTOR_HELP, parseSelector } from "./dsl.ts";
+import { formatListing, formatPlan, formatStatus, markerForPlan } from "./format.ts";
 import {
 	CUSTOM_TYPE,
 	type PruneLedgerEntry,
@@ -39,9 +39,9 @@ import {
 	undoRecord,
 	undoRequest,
 	writableSession,
-} from "./src/ops.ts";
-import { planPrune, type PruneRequest, type PruneRow, type Selector } from "./src/plan.ts";
-import { buildRows, isNestedToolCallId } from "./src/rows.ts";
+} from "./ops.ts";
+import { planPrune, type PruneRequest, type PruneRow, type Selector } from "./plan.ts";
+import { buildRows, isNestedToolCallId } from "./rows.ts";
 
 /** Simple selector/action result returned to the model. */
 interface PruneToolDetails {

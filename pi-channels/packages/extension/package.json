@@ -5,10 +5,10 @@
   "type": "module",
   "description": "Pi extension: multi-channel companions (Telegram + QQ Bot)",
   "pi": {
-    "extensions": ["./src/index.ts"]
+    "extensions": ["./index.ts"]
   },
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./index.ts"
   },
   "dependencies": {
     "@kun/pi-channels-core": "0.0.1",

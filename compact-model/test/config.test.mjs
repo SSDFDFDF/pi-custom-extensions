@@ -14,7 +14,7 @@ const {
 	isConfigured,
 	formatConfigSummary,
 	configPath,
-} = await load("../src/config.ts");
+} = await load("../config.ts");
 
 let tmpAgentDir;
 

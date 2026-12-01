@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { bindRetryHooks, installConstantDelayPatch } from "../src/retry-patch.ts";
-import { registerSession } from "../src/session-registry.ts";
+import { bindRetryHooks, installConstantDelayPatch } from "../retry-patch.ts";
+import { registerSession } from "../session-registry.ts";
 
 class Session {
 	constructor(manager = {}) {

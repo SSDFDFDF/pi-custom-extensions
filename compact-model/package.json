@@ -11,6 +11,6 @@
 		"check": "node --check test/load.mjs 2>/dev/null || true"
 	},
 	"pi": {
-		"extensions": ["./src/index.ts"]
+		"extensions": ["./index.ts"]
 	}
 }

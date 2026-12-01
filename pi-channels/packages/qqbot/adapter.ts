@@ -23,12 +23,12 @@ import type {
   ProfileId,
   RenderPolicy,
   TransportOwner,
-} from "../../core/src/index.ts";
+} from "../core/index.ts";
 import {
   DEFAULT_RENDER_POLICY,
   guessMimeFromName,
   normalizeRenderPolicy,
-} from "../../core/src/index.ts";
+} from "../core/index.ts";
 
 import { INTENT_GROUP_AND_C2C, QqbotGateway } from "./gateway.ts";
 import {

@@ -1,5 +1,5 @@
 /**
- * Run: node --loader /tmp/client-mimic-test-loader.mjs --test src/claude-identity.test.ts
+ * Run: node --loader /tmp/client-mimic-test-loader.mjs --test claude-identity.test.ts
  */
 import assert from "node:assert/strict";
 import { test } from "node:test";

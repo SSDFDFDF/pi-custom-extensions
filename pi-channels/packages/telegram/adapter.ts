@@ -20,11 +20,11 @@ import type {
   ProfileId,
   RenderPolicy,
   TransportOwner,
-} from "../../core/src/index.ts";
+} from "../core/index.ts";
 import {
   DEFAULT_RENDER_POLICY,
   normalizeRenderPolicy,
-} from "../../core/src/index.ts";
+} from "../core/index.ts";
 
 import { markdownToTelegramHtml } from "./render-html.ts";
 import { TelegramTransport } from "./transport.ts";

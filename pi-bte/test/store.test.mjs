@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { renderAgentContext } from "../src/agent-context.ts";
-import { BteStore } from "../src/store.ts";
-import { parseBoardRef, parseListScope } from "../src/types.ts";
+import { renderAgentContext } from "../agent-context.ts";
+import { BteStore } from "../store.ts";
+import { parseBoardRef, parseListScope } from "../types.ts";
 
 describe("BteStore", () => {
 	it("standalone tasks work without any board", () => {

@@ -8,7 +8,7 @@
  * lists, blockquote, hr. Images in MD need public URLs.
  */
 
-import type { RenderPolicy } from "../../core/src/index.ts";
+import type { RenderPolicy } from "../core/index.ts";
 
 export function usesQqbotMarkdown(render: RenderPolicy): boolean {
   return render.finalFormat === "native" || render.finalFormat === "compat";

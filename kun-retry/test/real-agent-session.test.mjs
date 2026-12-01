@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { mock, test } from "node:test";
 import { AgentSession } from "@earendil-works/pi-coding-agent";
-import { bindRetryHooks, installConstantDelayPatch } from "../src/retry-patch.ts";
-import { registerSession, resolveSession } from "../src/session-registry.ts";
-import { beginSoftAbort, installSoftAbortPatch } from "../src/soft-abort.ts";
+import { bindRetryHooks, installConstantDelayPatch } from "../retry-patch.ts";
+import { registerSession, resolveSession } from "../session-registry.ts";
+import { beginSoftAbort, installSoftAbortPatch } from "../soft-abort.ts";
 
 /**
  * REAL SDK retry/classification/post-run/abort methods, with fake session state

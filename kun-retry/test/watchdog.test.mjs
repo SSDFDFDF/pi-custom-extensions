@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createStallWatchdog } from "../src/watchdog.ts";
+import { createStallWatchdog } from "../watchdog.ts";
 
 // Only this standalone module and Node mocks are used: no Pi/config/model imports.
 function harness(t, overrides = {}) {

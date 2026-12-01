@@ -8,7 +8,7 @@ import {
 	MIN_INTERVAL_MS,
 	parseCommand,
 	parseDuration,
-} from "../src/parse.ts";
+} from "../parse.ts";
 
 /** Fixed local clock: 2026-09-20 12:00. Keeps the date-free forms deterministic. */
 const NOON = new Date(2026, 8, 20, 12, 0, 0).getTime();

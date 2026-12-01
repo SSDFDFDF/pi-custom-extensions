@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { DEFAULT_CONFIG, loadConfig, normalizeConfig, saveConfig } from "../src/config.ts";
+import { DEFAULT_CONFIG, loadConfig, normalizeConfig, saveConfig } from "../config.ts";
 
 test("rotation behavior defaults", () => {
 	// Only these two rotation fields are persisted; the candidate list is

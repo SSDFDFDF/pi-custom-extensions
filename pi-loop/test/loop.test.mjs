@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { mock, test } from "node:test";
-import createLoopExtension from "../src/index.ts";
+import createLoopExtension from "../index.ts";
 
 /** Minimal ExtensionAPI / ExtensionContext stub for the loop extension. */
 function createHarness() {

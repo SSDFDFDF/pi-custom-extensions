@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { bindRetryHooks, installConstantDelayPatch, MAX_EXPONENT } from "../src/retry-patch.ts";
+import { bindRetryHooks, installConstantDelayPatch, MAX_EXPONENT } from "../retry-patch.ts";
 
 function makeClass() {
 	class Settings {

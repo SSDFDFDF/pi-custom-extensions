@@ -3,7 +3,7 @@
  *
  * 配置文件: `<agentDir>/compact-model.config.json`（默认 ~/.pi/agent，尊重
  * PI_CODING_AGENT_DIR）。首次加载时写入默认值。风格与字段约束对齐
- * kun-retry/src/config.ts。
+ * kun-retry/config.ts。
  */
 
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";

@@ -7,8 +7,8 @@ import {
 	planWidgetLayout,
 	selectWidgetTasks,
 	widgetTaskCapacity,
-} from "../src/ui.ts";
-import { emptyState } from "../src/types.ts";
+} from "../ui.ts";
+import { emptyState } from "../types.ts";
 
 function task(id, status, boardId) {
 	return {

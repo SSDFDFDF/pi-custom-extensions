@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { DEFAULT_CONFIG } from "../src/config.ts";
-import { DEFAULT_MAX_AGENT_DELAY_MS, effectiveMaxAgentDelayMs } from "../src/settings-bridge.ts";
+import { DEFAULT_CONFIG } from "../config.ts";
+import { DEFAULT_MAX_AGENT_DELAY_MS, effectiveMaxAgentDelayMs } from "../settings-bridge.ts";
 
 /**
  * Pure-function tests for the retry-delay cap helper. The file-writing path is

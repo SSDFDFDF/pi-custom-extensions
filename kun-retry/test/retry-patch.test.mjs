@@ -8,7 +8,7 @@ import {
 	MIN_CONSTANT_DELAY_MS,
 	parseConstantDelayMs,
 	planConstantRetry,
-} from "../src/retry-patch.ts";
+} from "../retry-patch.ts";
 
 /** Reproduces Pi's own formula from AgentSession._prepareRetry. */
 function piDelay(retryAttemptAfterIncrement, baseDelayMs) {

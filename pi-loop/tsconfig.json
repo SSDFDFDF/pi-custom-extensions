@@ -10,5 +10,5 @@
     "baseUrl": ".",
     "types": ["node"]
   },
-  "include": ["index.ts", "src/**/*.ts"]
+  "include": ["*.ts"]
 }

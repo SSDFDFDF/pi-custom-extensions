@@ -25,9 +25,9 @@ test.after(() => {
 	rmSync(tempAgentDir, { recursive: true, force: true });
 });
 
-const { default: createKunRetry } = await import("../src/index.ts");
-const { DEFAULT_CONFIG, saveConfig } = await import("../src/config.ts");
-const { resolveSession } = await import("../src/session-registry.ts");
+const { default: createKunRetry } = await import("../index.ts");
+const { DEFAULT_CONFIG, saveConfig } = await import("../config.ts");
+const { resolveSession } = await import("../session-registry.ts");
 const STALL_MS = 90_000;
 const CORE_SETTINGS = { enabled: true, maxRetries: 10, baseDelayMs: 2_000 };
 const retryableMessage = () => ({

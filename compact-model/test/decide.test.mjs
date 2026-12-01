@@ -6,8 +6,8 @@ import { join } from "node:path";
 
 import { load } from "./load.mjs";
 
-const { handleBeforeCompact, carryOverFileOps, readRetrySettings } = await load("../src/decide.ts");
-const { normalizeConfig } = await load("../src/config.ts");
+const { handleBeforeCompact, carryOverFileOps, readRetrySettings } = await load("../decide.ts");
+const { normalizeConfig } = await load("../config.ts");
 
 const neverAbort = new AbortController().signal;
 const abortedSignal = AbortController.abort ? AbortController.abort(new Error("user cancelled")) : (() => { const c = new AbortController(); c.abort(); return c.signal; })();

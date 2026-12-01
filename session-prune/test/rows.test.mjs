@@ -9,9 +9,9 @@ import test from "node:test";
 
 import { SessionManager, load } from "./load.mjs";
 
-const { buildRows, isNestedToolCallId } = await load("../src/rows.ts");
-const { planPrune } = await load("../src/plan.ts");
-const { CUSTOM_TYPE, findPruneToUndo, planDrafts, pruneRecord, protectedOmission, readLedger, undoRecord, undoRequest } = await load("../src/ops.ts");
+const { buildRows, isNestedToolCallId } = await load("../rows.ts");
+const { planPrune } = await load("../plan.ts");
+const { CUSTOM_TYPE, findPruneToUndo, planDrafts, pruneRecord, protectedOmission, readLedger, undoRecord, undoRequest } = await load("../ops.ts");
 
 function assistantMessage(content, stopReason = "toolUse") {
 	return {

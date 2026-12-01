@@ -82,12 +82,11 @@ Claude Code 的 `metadata.user_id`、`x-anthropic-billing-header` preamble 一�
 
 ```
 compact-model/
-├── package.json        # pi.extensions → ./src/index.ts（唯一入口）
-├── src/
-│   ├── index.ts        # 钩子装配 + /compact-model 命令
-│   ├── config.ts       # 配置读写（原子写，PI_CODING_AGENT_DIR 支持）
-│   ├── decide.ts       # 纯决策函数（fileOps 继承 / 回退 / 参数组装）
-│   └── mimic.ts        # client-mimic 服务解析 + 伪装 streamFn（失败即透传）
+├── package.json        # pi.extensions → ./index.ts（唯一入口）
+├── index.ts            # 钩子装配 + /compact-model 命令
+├── config.ts           # 配置读写（原子写，PI_CODING_AGENT_DIR 支持）
+├── decide.ts           # 纯决策函数（fileOps 继承 / 回退 / 参数组装）
+├── mimic.ts            # client-mimic 服务解析 + 伪装 streamFn（失败即透传）
 └── test/               # node:test + jiti（本机 Node 无 strip-types）
 ```
 

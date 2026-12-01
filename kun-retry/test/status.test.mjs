@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createRetryStatus } from "../src/status.ts";
+import { createRetryStatus } from "../status.ts";
 
 function fakeTimers(t) {
 	let now = 0;

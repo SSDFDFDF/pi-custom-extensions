@@ -72,6 +72,8 @@ which previews the current session only.
 
 ## Development
 
+Sources live directly in this extension directory; `package.json` declares `./index.ts` as the `pi.extensions` entry.
+
 ```
 npm run check   # node --experimental-strip-types --check on all sources
 npm test        # node:test over test/*.mjs (needs node with TS support,

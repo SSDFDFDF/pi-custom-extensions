@@ -3,7 +3,7 @@
  *
  * handleBeforeCompact 是 session_before_compact 钩子的完整决策逻辑：
  * 它接收注入的 modelRegistry 视图、官方 compact() 与通知回调，返回一个
- * 指令对象，由 src/index.ts 的钩子装配层执行（return undefined / notify /
+ * 指令对象，由 index.ts 的钩子装配层执行（return undefined / notify /
  * return {compaction} / throw）。
  *
  * 设计原因：pi 对扩展提供的压缩摘要标记 fromHook=true，默认的文件列表
