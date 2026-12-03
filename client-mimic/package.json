@@ -1,7 +1,7 @@
 {
   "name": "client-mimic",
   "version": "0.1.1",
-  "description": "Make pi's outgoing provider requests look like another client (Codex CLI, Claude Code) for self-hosted gateways that gate on client fingerprint. Header/body rewrite only; no OAuth, no transport-layer spoofing. Includes /mimic update to pull client versions from npm.",
+  "description": "Rewrite outgoing provider headers/body for Codex CLI, Claude Code, and an Antigravity CLI-shaped header profile for self-hosted gateways. No OAuth or transport-layer spoofing.",
   "type": "module",
   "private": true,
   "keywords": [

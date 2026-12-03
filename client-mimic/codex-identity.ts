@@ -3,7 +3,7 @@
  * old files are not read, repaired or migrated.
  */
 import { randomBytes, randomUUID } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, openSync, readFileSync, readSync } from "node:fs";
 import { join } from "node:path";
 import { createDeviceId, uuidV4 } from "./claude-identity.ts";
 import { atomicWriteFile, withFileLock } from "./fs-util.ts";
@@ -92,9 +92,27 @@ export function advanceWindowChain(chain: CodexWindowChain): CodexWindowChain {
 	};
 }
 
+/** Pi allows explicit filenames and custom IDs. Read only the JSONL header. */
 export function extractSessionIdFromPath(path: string | undefined): string | undefined {
-	const base = path?.split(/[/\\]/).pop() ?? "";
-	return base.match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i)?.[1];
+	if (!path) return undefined;
+	try {
+		const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
+		try {
+			if (!fstatSync(fd).isFile()) return undefined;
+			const buffer = Buffer.alloc(64 * 1024);
+			const bytes = readSync(fd, buffer, 0, buffer.length, 0);
+			const firstLine = buffer.toString("utf8", 0, bytes).trimStart().split("\n", 1)[0];
+			const header = JSON.parse(firstLine) as { type?: unknown; id?: unknown } | null;
+			return header?.type === "session" && typeof header.id === "string" && header.id ? header.id : undefined;
+		} finally {
+			closeSync(fd);
+		}
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "ENOENT") return undefined;
+		// Unsaved parents may still be identifiable by Pi's generated path.
+		const base = path.split(/[/\\]/).pop() ?? "";
+		return base.match(/(?:^|_)([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i)?.[1];
+	}
 }
 
 export function createInitialIdentityState(piSessionKey = ""): CodexIdentityState {
@@ -123,7 +141,7 @@ export function resolveCodexIdentityOnSessionStart(
 ): CodexIdentityState {
 	const piSessionKey = sessionManager.getSessionId();
 	if (!piSessionKey) throw new Error("client-mimic: missing Pi session ID");
-	const known = store.byPiSession[piSessionKey];
+	const known = Object.hasOwn(store.byPiSession, piSessionKey) ? store.byPiSession[piSessionKey] : undefined;
 	if (known) {
 		const { updatedAt: _, ...ids } = known;
 		return { ...ids, piSessionKey, turnId: uuidV7() };
@@ -133,7 +151,8 @@ export function resolveCodexIdentityOnSessionStart(
 	const parentPath = sessionManager.getHeader()?.parentSession
 		?? (event.reason === "fork" ? event.previousSessionFile : undefined);
 	const parentKey = extractSessionIdFromPath(parentPath);
-	const parent = parentKey && parentKey !== piSessionKey ? store.byPiSession[parentKey] : undefined;
+	const parent = parentKey && parentKey !== piSessionKey && Object.hasOwn(store.byPiSession, parentKey)
+		? store.byPiSession[parentKey] : undefined;
 	if (parent) {
 		identity.sessionId = parent.sessionId;
 		identity.parentThreadId = parent.threadId;
@@ -149,7 +168,9 @@ export function recordFromState(state: CodexIdentityState): CodexIdentityRecord 
 }
 
 export function persistIdentityState(store: CodexIdentityStore, state: CodexIdentityState): void {
-	if (state.piSessionKey) store.byPiSession[state.piSessionKey] = recordFromState(state);
+	if (state.piSessionKey) {
+		store.byPiSession = { ...store.byPiSession, [state.piSessionKey]: recordFromState(state) };
+	}
 }
 
 /** Managed identity values always take precedence over provider/config values. */
@@ -224,7 +245,7 @@ export function saveIdentityStore(
 ): void {
 	try {
 		withFileLock(path, () => {
-			const merged = { ...loadIdentityStore(path).byPiSession };
+			const merged = Object.assign(Object.create(null) as CodexIdentityStore["byPiSession"], loadIdentityStore(path).byPiSession);
 			for (const [key, record] of Object.entries(store.byPiSession)) {
 				if (options.onlyKey !== undefined && key !== options.onlyKey) continue;
 				if (!isIdentityRecord(record)) throw new Error(`Invalid client-mimic identity for ${key}`);

@@ -7,10 +7,11 @@
  * 生效的，所以压缩请求会以 pi 的默认指纹发出——对接了客户端指纹校验的网关
  * 就会拒绝这次压缩（而普通对话正常）。
  *
- * 解决方式：client-mimic 把同一套改写逻辑发布成进程级服务
- * （`Symbol.for("pi.client-mimic.rewrite-service")`，见其
- * `rewrite-service.ts`），本模块解析该服务，在压缩请求上按与普通回合
- * 相同的顺序执行 header 改写 + payload 改写，再委托给上游 streamSimple。
+ * 解决方式：client-mimic 把同一套改写逻辑发布成共享服务（见其
+ * `rewrite-service.ts`），本模块按 ctx.sessionManager.getSessionId() 解析
+ * 注册表里的本会话服务。在压缩请求上按与普通回合相同的顺序执行
+ * header 改写 + payload 改写，再委托给上游 streamSimple。
+ * 没有注册表时兼容旧版进程级 singleton；有注册表时绝不借用其他会话。
  *
  * 契约与降级：
  * - 服务不存在（未安装 client-mimic）、版本不符、未启用（active=off）→ 原样透传。
@@ -21,6 +22,9 @@
 
 /** 与 client-mimic 共享的进程级服务键。字符串必须两端一致。 */
 export const REWRITE_SERVICE_KEY = Symbol.for("pi.client-mimic.rewrite-service");
+
+/** 可选的会话注册表：Map<Pi session id, service>，两端字符串必须一致。 */
+export const REWRITE_SERVICE_REGISTRY_KEY = Symbol.for("pi.client-mimic.rewrite-service-registry");
 
 /** 兼容的契约版本（见 client-mimic/rewrite-service.ts）。 */
 const SUPPORTED_SERVICE_VERSION = 1;
@@ -43,6 +47,8 @@ export interface MimicRewriteService {
 	activeProfile(): string | null;
 	rewriteHeaders(headers: Record<string, string | null>, model: MimicModelInfo): unknown;
 	patchPayload(payload: unknown, model: MimicModelInfo): MimicPatchOutcome;
+	/** 可选的请求快照；同一次请求的 headers/body 必须使用同一实例。 */
+	snapshot?(): MimicRewriteService;
 }
 
 /** 与 pi 的 provider streamSimple 同形；只做透传，不关心内部实现。 */
@@ -53,19 +59,35 @@ export type StreamSimpleLike = (
 ) => unknown;
 
 /**
- * 解析已发布的改写服务。任何不符合契约的全局值都视为“未安装”。
+ * 解析本会话的服务。保留 holder 参数用于旧调用/测试注入。
+ * 有注册表时必须提供 Pi session id；缺键、空表、非法表都不得回退到
+ * singleton。只有完全没有注册表时才兼容旧版 unkeyed publisher。
  */
 export function resolveMimicService(
 	holder: unknown = globalThis,
+	piSessionId?: string,
 ): MimicRewriteService | undefined {
-	const candidate = (holder as Record<symbol, unknown> | undefined)?.[REWRITE_SERVICE_KEY];
-	if (!candidate || typeof candidate !== "object") return undefined;
-	const service = candidate as Partial<MimicRewriteService>;
-	if (service.version !== SUPPORTED_SERVICE_VERSION) return undefined;
-	if (typeof service.activeProfile !== "function") return undefined;
-	if (typeof service.rewriteHeaders !== "function") return undefined;
-	if (typeof service.patchPayload !== "function") return undefined;
-	return service as MimicRewriteService;
+	try {
+		if (!holder || (typeof holder !== "object" && typeof holder !== "function")) return undefined;
+		const globals = holder as Record<symbol, unknown>;
+		let candidate: unknown;
+		if (REWRITE_SERVICE_REGISTRY_KEY in globals) {
+			const registry = globals[REWRITE_SERVICE_REGISTRY_KEY];
+			if (piSessionId === undefined || !(registry instanceof Map)) return undefined;
+			candidate = registry.get(piSessionId);
+		} else {
+			candidate = globals[REWRITE_SERVICE_KEY];
+		}
+		if (!candidate || typeof candidate !== "object") return undefined;
+		const service = candidate as Partial<MimicRewriteService>;
+		if (service.version !== SUPPORTED_SERVICE_VERSION) return undefined;
+		if (typeof service.activeProfile !== "function") return undefined;
+		if (typeof service.rewriteHeaders !== "function") return undefined;
+		if (typeof service.patchPayload !== "function") return undefined;
+		return service as MimicRewriteService;
+	} catch {
+		return undefined;
+	}
 }
 
 function modelInfoOf(model: unknown): MimicModelInfo {
@@ -79,19 +101,21 @@ function modelInfoOf(model: unknown): MimicModelInfo {
 
 /** 当前启用的伪装 profile；无服务或未启用时返回 null。 */
 export function activeMimicProfile(
-	resolve: () => MimicRewriteService | undefined = () => resolveMimicService(),
+	resolve?: () => MimicRewriteService | undefined,
+	piSessionId?: string,
 ): string | null {
-	const service = resolve();
-	if (!service) return null;
 	try {
-		return service.activeProfile();
+		const service = resolve ? resolve() : resolveMimicService(globalThis, piSessionId);
+		return service?.activeProfile() ?? null;
 	} catch {
 		return null;
 	}
 }
 
 export interface RewritingStreamOptions {
-	/** 服务解析器（测试注入）。默认读取全局符号。 */
+	/** 从 ctx.sessionManager.getSessionId() 获取，在创建本会话包装器时传入。 */
+	piSessionId?: string;
+	/** 服务解析器（测试注入）。默认按 piSessionId 读取全局注册表。 */
 	resolveService?: () => MimicRewriteService | undefined;
 	/** 真正的 provider streamSimple（生产环境注入 pi-ai/compat 的实现）。 */
 	delegate: StreamSimpleLike;
@@ -105,19 +129,23 @@ export interface RewritingStreamOptions {
  */
 export function createRewritingStreamFn(options: RewritingStreamOptions): StreamSimpleLike {
 	const { delegate } = options;
-	const resolve = options.resolveService ?? (() => resolveMimicService());
+	const resolve = options.resolveService ?? (() => resolveMimicService(globalThis, options.piSessionId));
 
 	return (model, context, streamOptions) => {
-		const service = resolve();
-		if (!service) return delegate(model, context, streamOptions);
-
+		// 一次 invocation 只解析/快照一次；onPayload 即使异步执行也复用它，
+		// 不会因另一会话启动、服务重载或 profile/identity 更新而重新选服务。
+		let captured: MimicRewriteService | undefined;
 		let active: string | null = null;
 		try {
-			active = service.activeProfile();
+			const published = resolve();
+			captured = published?.snapshot?.() ?? published;
+			active = captured?.activeProfile() ?? null;
 		} catch {
-			active = null;
+			// 解析/快照失败时不要借用 mutable hooks；压缩仍可原样发送。
+			return delegate(model, context, streamOptions);
 		}
-		if (!active) return delegate(model, context, streamOptions);
+		if (!captured || !active) return delegate(model, context, streamOptions);
+		const service = captured;
 
 		const info = modelInfoOf(model);
 		const headers: Record<string, string | null> = {

@@ -14,14 +14,18 @@
  * intentionally tiny and versioned; consumers resolve it defensively and keep
  * working when client-mimic is absent, disabled, or reloaded.
  *
- * Pattern matches `kun-retry`'s `Symbol.for(...)` hook registry: no import
- * coupling between extension packages, and reloads replace rather than stack.
+ * Session-aware consumers use the optional registry to avoid borrowing another
+ * session's identity in same-process SDK hosts. The original singleton remains
+ * available for v1 consumers; reloads replace rather than stack for each key.
  */
 
-/** Process-global key. Consumers must use the same string via `Symbol.for`. */
+/** Legacy v1 singleton key. Consumers must use the same string via `Symbol.for`. */
 export const REWRITE_SERVICE_KEY = Symbol.for("pi.client-mimic.rewrite-service");
 
-/** Contract version; bump when the method signatures change. */
+/** Optional `Map<Pi session id, service>`; an empty map still forbids fallback. */
+export const REWRITE_SERVICE_REGISTRY_KEY = Symbol.for("pi.client-mimic.rewrite-service-registry");
+
+/** Contract version; optional additions do not require a bump. */
 export const REWRITE_SERVICE_VERSION = 1;
 
 export type RewritePhase = "turn" | "compaction" | "test";
@@ -60,6 +64,8 @@ export interface ClientMimicRewriteService {
 	rewriteHeaders(headers: Record<string, string | null>, model: RewriteModelInfo): RewriteOutcome;
 	/** Patch a provider payload using the identity minted by `rewriteHeaders`. */
 	patchPayload(payload: unknown, model: RewriteModelInfo): PatchOutcome;
+	/** Capture request-local hooks/state; consumers call once before rewriting. */
+	snapshot?(): ClientMimicRewriteService;
 }
 
 type GlobalWithService = typeof globalThis & {
@@ -67,8 +73,8 @@ type GlobalWithService = typeof globalThis & {
 };
 
 /**
- * What the extension supplies; the factory adds the safety and diagnostics that
- * out-of-band consumers rely on (never throw, never mutate on failure).
+ * What the extension supplies; the factory contains rewrite failures and adds
+ * diagnostics. Optional snapshot acquisition can throw; consumers fail open.
  */
 export interface RewriteHooks {
 	/** Active profile key, or null when disabled / "off". */
@@ -79,6 +85,8 @@ export interface RewriteHooks {
 	applyHeaders(headers: Record<string, string | null>): void;
 	/** Apply payload patches; return the payload (the same object when unchanged). */
 	applyPayload(payload: unknown): unknown;
+	/** Capture profile/identity state for one request, with its own turn identity. */
+	snapshot?(): RewriteHooks;
 }
 
 /**
@@ -126,16 +134,80 @@ export function createRewriteService(hooks: RewriteHooks): ClientMimicRewriteSer
 				return { profile: null, payload, skipped: failure("body rewrite", err) };
 			}
 		},
+		// Lazy and recursive: a captured hook set may itself support snapshots.
+		// Snapshot failures propagate so consumers can send an unrewritten request.
+		...(typeof hooks.snapshot === "function"
+			? { snapshot: () => createRewriteService(hooks.snapshot!()) }
+			: {}),
 	};
 }
 
-/** Publish (or replace) the service for the current process. */
-export function publishRewriteService(service: ClientMimicRewriteService): void {
-	(globalThis as GlobalWithService)[REWRITE_SERVICE_KEY] = service;
+/** Validate the required v1 surface; optional methods do not affect compatibility. */
+function serviceOf(candidate: unknown): ClientMimicRewriteService | undefined {
+	if (!candidate || typeof candidate !== "object") return undefined;
+	const service = candidate as Partial<ClientMimicRewriteService>;
+	if (service.version !== REWRITE_SERVICE_VERSION) return undefined;
+	if (typeof service.activeProfile !== "function") return undefined;
+	if (typeof service.rewriteHeaders !== "function") return undefined;
+	if (typeof service.patchPayload !== "function") return undefined;
+	return service as ClientMimicRewriteService;
 }
 
-/** Remove the service, but only when `service` is still the published one. */
-export function clearRewriteService(service: ClientMimicRewriteService): void {
+/**
+ * Resolve by Pi session id when supplied. Once a registry exists, a missing or
+ * invalid entry never falls back to the singleton (even when the map is empty).
+ * Without a registry, old unkeyed publishers remain compatible.
+ */
+export function resolveRewriteService(piSessionId?: string): ClientMimicRewriteService | undefined {
+	try {
+		const holder = globalThis as GlobalWithService;
+		if (piSessionId !== undefined && REWRITE_SERVICE_REGISTRY_KEY in holder) {
+			const registry = holder[REWRITE_SERVICE_REGISTRY_KEY];
+			return serviceOf(registry instanceof Map ? registry.get(piSessionId) : undefined);
+		}
+		return serviceOf(holder[REWRITE_SERVICE_KEY]);
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * Publish (or replace) one session's service and mirror it to the v1 singleton.
+ * Unkeyed legacy publishers retain last-publisher-wins behavior only while no
+ * session owns a registry entry: factories running before session_start cannot
+ * replace a started session's service.
+ */
+export function publishRewriteService(service: ClientMimicRewriteService, piSessionId?: string): void {
 	const holder = globalThis as GlobalWithService;
-	if (holder[REWRITE_SERVICE_KEY] === service) delete holder[REWRITE_SERVICE_KEY];
+	const existing = holder[REWRITE_SERVICE_REGISTRY_KEY];
+	if (piSessionId !== undefined) {
+		const registry = existing instanceof Map ? existing : new Map<string, ClientMimicRewriteService>();
+		holder[REWRITE_SERVICE_REGISTRY_KEY] = registry;
+		registry.set(piSessionId, service);
+	} else if (existing instanceof Map && existing.size > 0) {
+		return;
+	}
+	holder[REWRITE_SERVICE_KEY] = service;
+}
+
+/**
+ * Remove only the matching owner at the supplied key. Clearing an old instance,
+ * a different session, or an unkeyed factory cannot remove a session's entry.
+ * Keep the empty registry as an isolation marker; legacy consumers see another
+ * remaining session's service when the current singleton owner shuts down.
+ */
+export function clearRewriteService(service: ClientMimicRewriteService, piSessionId?: string): void {
+	const holder = globalThis as GlobalWithService;
+	const registry = holder[REWRITE_SERVICE_REGISTRY_KEY];
+	if (piSessionId !== undefined) {
+		if (!(registry instanceof Map) || registry.get(piSessionId) !== service) return;
+		registry.delete(piSessionId);
+		if (holder[REWRITE_SERVICE_KEY] !== service) return;
+		const remaining = [...registry.values()].at(-1);
+		if (remaining !== undefined) holder[REWRITE_SERVICE_KEY] = remaining;
+		else delete holder[REWRITE_SERVICE_KEY];
+	} else {
+		if (registry instanceof Map && [...registry.values()].includes(service)) return;
+		if (holder[REWRITE_SERVICE_KEY] === service) delete holder[REWRITE_SERVICE_KEY];
+	}
 }

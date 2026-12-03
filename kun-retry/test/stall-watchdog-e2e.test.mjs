@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { mock, test } from "node:test";
 import { AgentSession } from "@earendil-works/pi-coding-agent";
+import { registerSyntheticRequest } from "./synthetic-request.mjs";
 
 /**
  * Real extension factories + real SDK prototypes, fake session state and mock
@@ -67,14 +68,19 @@ function makeExtensionHarness(t) {
 		async shutdown() {
 			const ctx = activeCtx;
 			activeCtx = undefined;
-			if (ctx) await handlers.session_shutdown({ type: "session_shutdown" }, ctx);
+			if (ctx) {
+				await handlers.session_shutdown({ type: "session_shutdown" }, ctx);
+				ctx.finishRequest();
+			}
 		},
 		async request(ctx) {
 			ctx.isIdle = () => false;
+			ctx.startRequest();
 			await handlers.before_provider_request({ type: "before_provider_request" }, ctx);
 		},
 		async end(ctx, message) {
-			return handlers.message_end({ type: "message_end", message }, ctx);
+			try { return await handlers.message_end({ type: "message_end", message }, ctx); }
+			finally { ctx.finishRequest(); }
 		},
 		async command(args, ctx) {
 			assert.ok(commands.has("retry"), "/retry command registered");
@@ -91,11 +97,13 @@ function makeRealSession({ captured = true, manager = {}, settings = {} } = {}) 
 	const events = [];
 	const omitted = [];
 	let agentAborts = 0;
+	let requestAborts = 0;
+	let request;
 	const coreSettings = { ...CORE_SETTINGS, ...settings };
 	session.sessionManager = manager;
 	session.settingsManager = { getRetrySettings: () => coreSettings };
 	session.agent = {
-		abort() { agentAborts += 1; },
+		abort() { agentAborts += 1; request?.parent.abort(); },
 		state: { messages: [], model: { provider: "test", id: "no-network", contextWindow: 128_000 } },
 		hasQueuedMessages: () => false,
 	};
@@ -119,13 +127,23 @@ function makeRealSession({ captured = true, manager = {}, settings = {} } = {}) 
 	};
 	if (captured) capture();
 	else assert.equal(resolveSession(manager), undefined);
-	return { session, events, omitted, coreSettings, capture, agentAborts: () => agentAborts };
+	return {
+		session, events, omitted, coreSettings, capture,
+		agentAborts: () => agentAborts, requestAborts: () => requestAborts,
+		get request() { return request; },
+		startRequest() {
+			request?.cleanup();
+			request = registerSyntheticRequest(session, { onAbort: () => requestAborts++ });
+			return request;
+		},
+	};
 }
 
 /** abort() takes the genuine Escape/user-cancel path, not a watchdog stub. */
 function makeUiContext(probe, { manager = probe.session.sessionManager } = {}) {
 	const notices = [];
 	const statuses = [];
+	let request;
 	const ctx = {
 		sessionManager: manager,
 		hasUI: true,
@@ -138,6 +156,8 @@ function makeUiContext(probe, { manager = probe.session.sessionManager } = {}) {
 		},
 		notices, statuses,
 		abortCalls: 0,
+		startRequest() { request = probe.startRequest(); ctx.signal = request.parent.signal; },
+		finishRequest() { request?.cleanup(); },
 	};
 	ctx.abort = () => {
 		ctx.abortCalls += 1;
@@ -188,7 +208,10 @@ test("stalled stream is soft-aborted, rewritten and retried by the real SDK", as
 	const ctx = makeUiContext(probe);
 	await harness.start(ctx);
 	const rewritten = await watchdogMessage(harness, ctx);
-	assert.equal(probe.agentAborts(), 1);
+	assert.equal(probe.requestAborts(), 1);
+	assert.equal(probe.agentAborts(), 0);
+	assert.equal(probe.request.parent.signal.aborted, false);
+	assert.equal(probe.request.signal.aborted, true);
 	assert.equal(ctx.abortCalls, 0, "watchdog must never use user-cancel ctx.abort()");
 	assert.equal(probe.session._agentRunAbortRequested, false);
 	assert.equal(rewritten?.message?.stopReason, "error");
@@ -211,7 +234,8 @@ test("two extension factories: parent watchdog and retry policy never target chi
 	// A child message must not become the parent's status/retry owner.
 	await child.end(childCtx, { role: "assistant", content: [{ type: "text", text: "child done" }], stopReason: "stop" });
 	mock.timers.tick(STALL_MS);
-	assert.equal(parentProbe.agentAborts(), 1, "only the parent's provider stream was stopped");
+	assert.equal(parentProbe.requestAborts(), 1, "only the parent's provider stream was stopped");
+	assert.equal(parentProbe.agentAborts(), 0);
 	assert.equal(childProbe.agentAborts(), 0);
 	assert.equal(parentCtx.abortCalls, 0);
 	assert.equal(childCtx.abortCalls, 0);
@@ -245,7 +269,8 @@ test("child shutdown invalidates its old watchdog without disarming parent watch
 	await child.shutdown();
 	const staleReads = makeStale(childCtx);
 	mock.timers.tick(STALL_MS * 2);
-	assert.equal(parentProbe.agentAborts(), 1);
+	assert.equal(parentProbe.requestAborts(), 1);
+	assert.equal(parentProbe.agentAborts(), 0);
 	assert.equal(childProbe.agentAborts(), 0, "old child timer is terminal after shutdown");
 	assert.equal(staleReads(), 0);
 	assert.equal(parentCtx.abortCalls + childCtx.abortCalls, 0);
@@ -290,7 +315,8 @@ test("/reload new context with same manager works through _bindExtensionCore, wi
 	mock.timers.tick(STALL_MS / 2);
 	assert.equal(probe.agentAborts(), 0, "old deadline must not abort the new request");
 	mock.timers.tick(STALL_MS / 2);
-	assert.equal(probe.agentAborts(), 1);
+	assert.equal(probe.requestAborts(), 1);
+	assert.equal(probe.agentAborts(), 0);
 	assert.equal(oldCtx.abortCalls + newCtx.abortCalls, 0);
 	const rewritten = await reloaded.end(newCtx, abortedMessage());
 	assert.equal(rewritten?.message?.stopReason, "error");
@@ -313,7 +339,8 @@ test("late old shutdown cannot unbind replacement factory hooks on the same mana
 	const oldReads = makeStale(oldCtx);
 	await replacement.request(newCtx);
 	mock.timers.tick(STALL_MS);
-	assert.equal(probe.agentAborts(), 1, "only replacement's request fired");
+	assert.equal(probe.requestAborts(), 1, "only replacement's request fired");
+	assert.equal(probe.agentAborts(), 0);
 	const rewritten = await replacement.end(newCtx, abortedMessage());
 	await finishCoreRetry(probe, rewritten.message, 90_000);
 	assert.equal(oldReads(), 0);
@@ -357,10 +384,11 @@ test("Escape still marks real user cancellation, and the watchdog cannot invent 
 	await harness.start(ctx);
 	const rewritten = await watchdogMessage(harness, ctx);
 	assert.equal(probe.session._agentRunAbortRequested, false);
-	assert.equal(probe.agentAborts(), 1);
+	assert.equal(probe.requestAborts(), 1);
+	assert.equal(probe.agentAborts(), 0);
 	await AgentSession.prototype.abort.call(probe.session);
 	assert.equal(probe.session._agentRunAbortRequested, true);
-	assert.equal(probe.agentAborts(), 2);
+	assert.equal(probe.agentAborts(), 1, "only explicit user cancellation invokes agent.abort");
 	probe.session._lastAssistantMessage = rewritten.message;
 	assert.equal(await AgentSession.prototype._handlePostAgentRun.call(probe.session), false);
 	assert.equal(probe.events.filter((event) => event.type === "auto_retry_start").length, 0);
@@ -368,9 +396,45 @@ test("Escape still marks real user cancellation, and the watchdog cannot invent 
 	// Cancellation before another timer expires also fails closed.
 	await harness.request(ctx);
 	mock.timers.tick(STALL_MS);
-	assert.equal(probe.agentAborts(), 2);
+	assert.equal(probe.agentAborts(), 1);
+	assert.equal(probe.requestAborts(), 1);
 	assert.equal(await harness.end(ctx, abortedMessage()), undefined);
 	assert.equal(ctx.abortCalls, 0);
+});
+
+test("user cancellation after a confirmed watchdog abort wins before message_end", async (t) => {
+	const harness = makeExtensionHarness(t);
+	const probe = makeRealSession();
+	const ctx = makeUiContext(probe);
+	await harness.start(ctx);
+	await harness.request(ctx);
+	mock.timers.tick(STALL_MS);
+	assert.equal(probe.requestAborts(), 1);
+	assert.equal(probe.agentAborts(), 0);
+	assert.equal(probe.request.parent.signal.aborted, false);
+	await AgentSession.prototype.abort.call(probe.session);
+	assert.equal(probe.request.parent.signal.aborted, true);
+	assert.equal(probe.agentAborts(), 1);
+	assert.equal(await harness.end(ctx, abortedMessage()), undefined, "user cancel suppresses the pending watchdog rewrite");
+	probe.session._lastAssistantMessage = abortedMessage();
+	assert.equal(await AgentSession.prototype._handlePostAgentRun.call(probe.session), false);
+	assert.equal(probe.events.filter((event) => event.type === "auto_retry_start").length, 0);
+});
+
+test("multiple active requests cannot produce a watchdog abort or retry marker", async (t) => {
+	const harness = makeExtensionHarness(t);
+	const probe = makeRealSession();
+	const ctx = makeUiContext(probe);
+	await harness.start(ctx);
+	await harness.request(ctx);
+	const overlapping = registerSyntheticRequest(probe.session, { parent: probe.request.parent });
+	t.after(() => overlapping.cleanup());
+	mock.timers.tick(STALL_MS);
+	assert.equal(probe.requestAborts(), 0);
+	assert.equal(probe.agentAborts(), 0);
+	assert.equal(overlapping.signal.aborted, false);
+	assert.equal(probe.request.signal.aborted, false);
+	assert.equal(await harness.end(ctx, abortedMessage()), undefined);
 });
 
 test("message_end UI method failures cannot stop watchdog, matched-error or empty-response rewrites", async (t) => {
@@ -382,7 +446,8 @@ test("message_end UI method failures cannot stop watchdog, matched-error or empt
 	ctx.ui.notify = () => { throw new Error("broken notification"); };
 	const stalled = await watchdogMessage(harness, ctx);
 	assert.equal(stalled?.message?.stopReason, "error");
-	assert.equal(probe.agentAborts(), 1);
+	assert.equal(probe.requestAborts(), 1);
+	assert.equal(probe.agentAborts(), 0);
 	await finishCoreRetry(probe, stalled.message, 2_000);
 
 	const matched = await harness.end(ctx, { ...retryableMessage(), errorMessage: "HTTP 403 provider denied request" });
@@ -401,7 +466,8 @@ test("throwing lifecycle UI getters do not suppress message_end or core retry", 
 	await harness.request(ctx);
 	makeStale(ctx);
 	mock.timers.tick(STALL_MS);
-	assert.equal(probe.agentAborts(), 1, "watchdog ownership does not depend on UI getters");
+	assert.equal(probe.requestAborts(), 1, "watchdog ownership does not depend on UI getters");
+	assert.equal(probe.agentAborts(), 0);
 	const rewritten = await harness.end(ctx, abortedMessage());
 	assert.equal(rewritten?.message?.stopReason, "error");
 	await finishCoreRetry(probe, rewritten.message, 2_000);

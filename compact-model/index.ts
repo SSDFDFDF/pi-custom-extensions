@@ -6,9 +6,8 @@
  * 仅替换 LLM 与鉴权；未配置时钩子第一行返回，完全零侵入。
  *
  * 已知限制：
- * - streamFn 固定传 undefined → compact() 走 completeSimple 直连，不经
- *   ModelRuntime 的 streamSimple；client-mimic 的 wrapProviders（wrap
- *   streamSimple）不覆盖本路径。需要客户端伪装的端点不适合作为压缩模型。
+ * - compact() 不经 ModelRuntime provider wrappers；followClientMimic 开启时
+ *   按当前 Pi 会话解析独立的 rewrite service，复用其 headers/body 快照。
  * - thinkingLevel 默认 "off"：压缩是单次离线摘要，烧 thinking 不划算；
  *   "inherit" 会用会话当前级别（仅当模型 reasoning 时生效）。
  */
@@ -69,28 +68,30 @@ function withoutDeletedHeaders(
  * 压缩请求的 streamSimple：先按 client-mimic 当前 profile 伪装，再走官方
  * api 实现（compat streamSimple）。未安装/未启用 client-mimic 时就是原样透传。
  */
-const compactStreamFn: StreamSimpleLike = createRewritingStreamFn({
+const compactStreamFn = (ctx: ExtensionContext): StreamSimpleLike => createRewritingStreamFn({
+	piSessionId: ctx.sessionManager.getSessionId(),
 	delegate: compatStreamSimple as unknown as StreamSimpleLike,
 });
 
-/** 当前生效的伪装 profile（用于状态与提示；无则 null）。 */
-const mimicProfile = (): string | null => activeMimicProfile();
+/** 按会话解析，绝不借用同一进程中另一个会话的服务。 */
+const mimicProfile = (ctx: ExtensionContext): string | null =>
+	activeMimicProfile(undefined, ctx.sessionManager.getSessionId());
 
 export default function compactModel(pi: ExtensionAPI) {
 	let cfg = loadConfig();
 
 	/** 当前伪装状态的人类可读描述（status / mimic 命令用）。 */
-	const describeMimic = (): string => {
+	const describeMimic = (ctx: ExtensionContext): string => {
 		if (!cfg.followClientMimic) return "关闭（followClientMimic=off）";
-		const profile = mimicProfile();
+		const profile = mimicProfile(ctx);
 		return profile
 			? `启用（${profile}；压缩请求复用其 headers/body 伪装）`
 			: "未生效（client-mimic 未安装/未激活，压缩按原样发出）";
 	};
 
 	/** 单行提示后缀。 */
-	const mimicTag = (): string => {
-		const profile = cfg.followClientMimic ? mimicProfile() : null;
+	const mimicTag = (ctx: ExtensionContext): string => {
+		const profile = cfg.followClientMimic ? mimicProfile(ctx) : null;
 		return profile ? ` [mimic=${profile}]` : "";
 	};
 
@@ -116,7 +117,7 @@ export default function compactModel(pi: ExtensionAPI) {
 					args.thinkingLevel as never,
 					// 默认 undefined = 官方 completeSimple 直连；启用 followClientMimic 时
 					// 用包装后的 streamFn，在压缩请求上复用 client-mimic 的伪装。
-					cfg.followClientMimic ? (compactStreamFn as never) : undefined,
+					cfg.followClientMimic ? (compactStreamFn(ctx) as never) : undefined,
 					args.env,
 					args.retry as never,
 					undefined,
@@ -144,7 +145,7 @@ export default function compactModel(pi: ExtensionAPI) {
 				notify(ctx, "warning", "compact-model: 回退 pi 原版压缩。可用 provider: " + describeProviders(ctx));
 				return undefined;
 			case "compaction": {
-				const mimic = cfg.followClientMimic ? mimicProfile() : null;
+				const mimic = cfg.followClientMimic ? mimicProfile(ctx) : null;
 				notify(
 					ctx,
 					"info",
@@ -204,7 +205,7 @@ export default function compactModel(pi: ExtensionAPI) {
 							lines.push(`解析: ✓ ${cfg.provider}/${cfg.model}，鉴权: ${resolution.hasAuth ? "已配置" : "未配置"}`);
 						}
 					}
-					lines.push(`client-mimic: ${describeMimic()}`);
+					lines.push(`client-mimic: ${describeMimic(ctx)}`);
 					report(lines.join("\n"));
 					return;
 				}
@@ -255,13 +256,13 @@ export default function compactModel(pi: ExtensionAPI) {
 					const [value] = rest;
 					if (value !== "on" && value !== "off") {
 						report(
-							`当前: ${cfg.followClientMimic ? "on" : "off"}（${describeMimic()}）。用法: /compact-model mimic [on|off]`,
+							`当前: ${cfg.followClientMimic ? "on" : "off"}（${describeMimic(ctx)}）。用法: /compact-model mimic [on|off]`,
 							"warning",
 						);
 						return;
 					}
 					cfg = saveConfig({ followClientMimic: value === "on" });
-					report(`followClientMimic → ${value}（当前 ${describeMimic()}）`);
+					report(`followClientMimic → ${value}（当前 ${describeMimic(ctx)}）`);
 					return;
 				}
 				case "test": {
@@ -269,7 +270,7 @@ export default function compactModel(pi: ExtensionAPI) {
 						report("尚未设置模型，先 /compact-model set <provider> <modelId>", "warning");
 						return;
 					}
-					report(`正在测试 ${cfg.provider}/${cfg.model} …${mimicTag()}`);
+					report(`正在测试 ${cfg.provider}/${cfg.model} …${mimicTag(ctx)}`);
 					const started = Date.now();
 					try {
 						const resolution = await resolveModel(ctx, cfg);
@@ -288,7 +289,7 @@ export default function compactModel(pi: ExtensionAPI) {
 								: resolution.model;
 						// 与压缩同一条链路：同一份伪装 + 同一个 api 实现。
 						const streamFn = cfg.followClientMimic
-							? compactStreamFn
+							? compactStreamFn(ctx)
 							: (compatStreamSimple as unknown as StreamSimpleLike);
 						const stream = streamFn(
 							requestModel,

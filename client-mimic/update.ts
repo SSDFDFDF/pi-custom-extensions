@@ -1,4 +1,4 @@
-import { loadConfig, saveConfig, type MimicConfig } from "./config.ts";
+import type { MimicConfig } from "./config.ts";
 
 export interface UpdateResult {
 	key: string;
@@ -44,12 +44,8 @@ function encodeNpmName(name: string): string {
 	return encodeURIComponent(name);
 }
 
-/**
- * Update the `version` of one profile (or all profiles with an npmPackage)
- * from the npm registry. Persists changes to the config file.
- */
-export async function updateVersions(target: string | undefined, signal?: AbortSignal): Promise<UpdateResult[]> {
-	const cfg = loadConfig();
+/** Fetch updates for an explicit snapshot. No implicit global file access. */
+export async function updateVersions(cfg: MimicConfig, target: string | undefined, signal?: AbortSignal): Promise<UpdateResult[]> {
 	const keys = pickKeys(cfg, target);
 	const results: UpdateResult[] = [];
 
@@ -71,25 +67,36 @@ export async function updateVersions(target: string | undefined, signal?: AbortS
 			const latest = await fetchLatestVersion(p.npmPackage, signal);
 			base.latest = latest;
 			base.changed = latest !== p.version;
-			if (base.changed) p.version = latest;
 			results.push(base);
 		} catch (e) {
 			results.push({ ...base, error: e instanceof Error ? e.message : String(e) });
 		}
 	}
 
-	// Persist only if something actually changed. Pass the fully-resolved config
-	// (not just the patch) so saveConfig's internal re-read cannot clobber the
-	// versions we just fetched with a stale on-disk copy.
-	if (results.some((r) => r.changed)) {
-		saveConfig(cfg);
-	}
 	return results;
+}
+
+/** Apply only fetched version fields under the caller's storage lock. */
+export function applyVersionUpdates(cfg: MimicConfig, results: UpdateResult[]): Partial<MimicConfig> {
+	const profiles = { ...cfg.profiles };
+	for (const result of results) {
+		if (!result.changed || result.error) continue;
+		const profile = profiles[result.key];
+		if (!profile || profile.npmPackage !== result.npmPackage || profile.version !== result.previous) {
+			result.changed = false;
+			result.error = "profile changed during version refresh; update skipped";
+			continue;
+		}
+		profiles[result.key] = { ...profile, version: result.latest };
+	}
+	return { profiles };
 }
 
 function pickKeys(cfg: MimicConfig, target: string | undefined): string[] {
 	const t = (target ?? "").trim();
-	if (!t || t === "all") return Object.keys(cfg.profiles);
+	if (!t || t === "all") {
+		return Object.keys(cfg.profiles).filter((key) => !!cfg.profiles[key].npmPackage);
+	}
 	if (cfg.profiles[t]) return [t];
 	return [];
 }

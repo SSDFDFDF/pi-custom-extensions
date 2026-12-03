@@ -6,27 +6,35 @@ import { join } from "node:path";
 import test from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import clientMimic from "./index.ts";
-import { DEFAULT_PROFILES } from "./config.ts";
+import { DEFAULT_CONFIG, DEFAULT_PROFILES } from "./config.ts";
 import { identityStorePath, loadIdentityStore, uuidV7 } from "./codex-identity.ts";
 import { isUuidV4, isUuidV7 } from "./ids.ts";
+import { loadSessionConfig } from "./session-config.ts";
 
 async function isolated(run: (dir: string) => Promise<void>, config: Record<string, unknown> = {}) {
 	const dir = mkdtempSync(join(tmpdir(), "mimic-reset-"));
 	const previous = process.env.PI_CODING_AGENT_DIR;
+	const previousFetch = globalThis.fetch;
 	process.env.PI_CODING_AGENT_DIR = dir;
+	globalThis.fetch = (async (url: string | URL | Request) => {
+		const target = String(url);
+		const version = target.includes("@openai/codex") ? "0.999.0" : "9.9.9";
+		return new Response(JSON.stringify({ version }), { status: 200 });
+	}) as typeof fetch;
 	writeFileSync(join(dir, "client-mimic.config.json"), JSON.stringify({
 		enabled: true, active: "codex", systemPrompt: { mode: "off" }, ...config,
 	}));
 	try {
 		await run(dir);
 	} finally {
+		globalThis.fetch = previousFetch;
 		if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
 		else process.env.PI_CODING_AGENT_DIR = previous;
 		rmSync(dir, { recursive: true, force: true });
 	}
 }
 
-function harness(piId = uuidV7()) {
+function harness(piId = uuidV7(), flag?: string) {
 	const handlers = new Map<string, (event: any, ctx: any) => any>();
 	const commands = new Map<string, any>();
 	const providers = new Map<string, any>();
@@ -45,15 +53,21 @@ function harness(piId = uuidV7()) {
 			getSessionId: () => sessionId,
 			getHeader: () => ({ parentSession }),
 		},
+		modelRegistry: {
+			getProvider: (name: string) => name === "relay" ? { id: name } : undefined,
+			getRegisteredProviderConfig: (name: string) => providers.get(name),
+			getRegisteredNativeProvider: () => undefined,
+		},
 		isIdle: () => idle,
 		hasPendingMessages: () => pending,
 	};
 	clientMimic({
 		registerFlag() {},
-		getFlag() {},
+		getFlag() { return flag; },
 		on(event: string, handler: any) { handlers.set(event, handler); },
 		registerCommand(name: string, command: any) { commands.set(name, command); },
 		registerProvider(name: string, provider: any) { providers.set(name, provider); },
+		unregisterProvider(name: string) { providers.delete(name); },
 	} as unknown as ExtensionAPI);
 	const emit = (event: string, value = {}) => handlers.get(event)!({ type: event, ...value }, ctx);
 	return {
@@ -77,9 +91,9 @@ function harness(piId = uuidV7()) {
 	};
 }
 
-test("reset replaces all identities, persists across reload/resume, and leaves Pi history alone", async () => {
+test("full reset replaces identities/config, refreshes versions, and preserves identities across reload/resume", async () => {
 	await isolated(async (dir) => {
-		const h = harness();
+		const h = harness(undefined, "codex");
 		h.start();
 		h.emit("session_compact");
 		const old = h.record();
@@ -105,6 +119,21 @@ test("reset replaces all identities, persists across reload/resume, and leaves P
 		assert.match(next.deviceId, /^[a-f0-9]{64}$/);
 		assert.notEqual(next.deviceId, old.deviceId);
 
+		const resetConfig = loadSessionConfig(h.piId)!;
+		assert.equal(readFileSync(join(dir, "client-mimic.config.json"), "utf8"), config);
+		assert.equal(resetConfig.enabled, DEFAULT_CONFIG.enabled);
+		assert.equal(resetConfig.active, DEFAULT_CONFIG.active);
+		assert.deepEqual(resetConfig.systemPrompt, DEFAULT_CONFIG.systemPrompt);
+		assert.deepEqual(resetConfig.wrapProviders, DEFAULT_CONFIG.wrapProviders);
+		assert.deepEqual(Object.keys(resetConfig.profiles), Object.keys(DEFAULT_PROFILES));
+		for (const [key, profile] of Object.entries(DEFAULT_PROFILES)) {
+			const version = key === "antigravity" ? profile.version : key === "claude-code" ? "9.9.9" : "0.999.0";
+			assert.deepEqual(resetConfig.profiles[key], { ...profile, version });
+		}
+		assert.deepEqual(h.headers(), {}, "reset clears the startup override and selects off");
+		assert.match(h.notifications.at(-1)!.text, /full reset completed/);
+		await h.command("use codex");
+
 		// No old legacy files created
 		assert.equal(existsSync(join(dir, "client-mimic.device_id")), false);
 		assert.equal(existsSync(join(dir, "client-mimic.installation_id")), false);
@@ -129,7 +158,6 @@ test("reset replaces all identities, persists across reload/resume, and leaves P
 		assert.equal(payload.metadata.custom, "keep");
 		assert.ok(isUuidV7(payload.metadata.turn_id));
 		assert.notEqual(payload.metadata.turn_id, oldTurn);
-		assert.equal(readFileSync(join(dir, "client-mimic.config.json"), "utf8"), config);
 
 		const reloaded = harness(h.piId);
 		reloaded.start("reload");
@@ -256,7 +284,7 @@ test("reset works while off and persists a replacement for a native UUIDv4 Claud
 	}, { active: "off" });
 });
 
-test("custom Claude profiles and show use the requested identity family", async () => {
+test("full reset removes custom Claude profiles/wrapper settings; built-ins use the new identity family", async () => {
 	await isolated(async () => {
 		const h = harness();
 		h.start();
@@ -265,20 +293,32 @@ test("custom Claude profiles and show use the requested identity family", async 
 		assert.match(h.notifications.at(-1)!.text, /X-Claude-Code-Session-Id: [a-f0-9-]{14}4/);
 		await h.command("use custom-claude");
 		assert.equal(h.providers.size, 1);
-		const registered = h.providers.get("relay");
 		await h.command("reset-ids");
-		assert.equal(h.providers.get("relay"), registered, "reset updates options without nested wrappers");
+		assert.equal(h.providers.has("relay"), false, "reset restores the original provider dispatch");
+		assert.deepEqual(h.headers(), {});
+		const resetConfig = loadSessionConfig(h.piId)!;
+		assert.deepEqual(resetConfig.wrapProviders, []);
+		assert.equal(resetConfig.profiles["custom-claude"], undefined);
+		await h.command("use custom-claude");
+		assert.equal(h.notifications.at(-1)!.level, "error");
+		await h.command("use claude-code");
+		assert.equal(h.providers.has("relay"), false, "reset removed the wrapper setting");
 		const headers = h.headers();
 		assert.ok(isUuidV4(headers["X-Claude-Code-Session-Id"]!));
 		assert.equal(JSON.parse(h.body().metadata.user_id).session_id, headers["X-Claude-Code-Session-Id"]);
 	}, { wrapProviders: ["relay"], profiles: { "custom-claude": DEFAULT_PROFILES["claude-code"] } });
 });
 
-test("reset replaces pinned identity headers/template vars and Lite cache metadata", async () => {
+test("full reset clears pinned headers/template vars; reactivated Lite uses fresh cache metadata", async () => {
 	await isolated(async () => {
 		const h = harness();
 		h.start();
 		await h.command("reset-ids");
+		assert.deepEqual(h.headers(), {});
+		const resetConfig = loadSessionConfig(h.piId)!;
+		assert.deepEqual(resetConfig.profiles["codex-lite"].headers, DEFAULT_PROFILES["codex-lite"].headers);
+		assert.deepEqual(resetConfig.profiles["codex-lite"].templateVars, {});
+		await h.command("use codex-lite");
 		const headers = h.headers();
 		const body = h.body({ input: [], prompt_cache_key: "old", client_metadata: { session_id: "old" } });
 		assert.equal(headers["session-id"], h.record().sessionId);
@@ -292,14 +332,14 @@ test("reset replaces pinned identity headers/template vars and Lite cache metada
 });
 
 test("file prompt arguments do not include the mode token", async () => {
-	await isolated(async (dir) => {
+	await isolated(async () => {
 		const h = harness();
 		h.start();
 		await h.command("prompt codex file /tmp/My Prompt.md");
-		let cfg = JSON.parse(readFileSync(join(dir, "client-mimic.config.json"), "utf8"));
+		let cfg = loadSessionConfig(h.piId)!;
 		assert.equal(cfg.profiles.codex.systemPrompt.file, "/tmp/My Prompt.md");
 		await h.command("prompt codex file");
-		cfg = JSON.parse(readFileSync(join(dir, "client-mimic.config.json"), "utf8"));
+		cfg = loadSessionConfig(h.piId)!;
 		assert.equal(cfg.profiles.codex.systemPrompt.file, "extensions/client-mimic/prompts/codex.md");
 	});
 });

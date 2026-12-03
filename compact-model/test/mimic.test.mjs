@@ -1,10 +1,35 @@
-import { test } from "node:test";
+import { test, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
 
 import { load } from "./load.mjs";
 
-const { REWRITE_SERVICE_KEY, createRewritingStreamFn, resolveMimicService, activeMimicProfile } =
-	await load("../mimic.ts");
+const {
+	REWRITE_SERVICE_KEY,
+	REWRITE_SERVICE_REGISTRY_KEY,
+	createRewritingStreamFn,
+	resolveMimicService,
+	activeMimicProfile,
+} = await load("../mimic.ts");
+const {
+	REWRITE_SERVICE_KEY: PUBLISHED_SERVICE_KEY,
+	REWRITE_SERVICE_REGISTRY_KEY: PUBLISHED_REGISTRY_KEY,
+	createRewriteService,
+	publishRewriteService,
+	clearRewriteService,
+} = await load("../../client-mimic/rewrite-service.ts");
+
+const globalKeys = [REWRITE_SERVICE_KEY, REWRITE_SERVICE_REGISTRY_KEY];
+let savedGlobals;
+beforeEach(() => {
+	savedGlobals = globalKeys.map((key) => Object.getOwnPropertyDescriptor(globalThis, key));
+	for (const key of globalKeys) delete globalThis[key];
+});
+afterEach(() => {
+	globalKeys.forEach((key, index) => {
+		delete globalThis[key];
+		if (savedGlobals[index]) Object.defineProperty(globalThis, key, savedGlobals[index]);
+	});
+});
 
 const MODEL = { provider: "custom-x", api: "openai-completions", id: "cheap-flash" };
 
@@ -165,4 +190,226 @@ test("activeMimicProfile: 有服务 → profile；无服务/抛错 → null", ()
 		),
 		null,
 	);
+	assert.equal(activeMimicProfile(() => { throw new Error("resolve boom"); }), null);
+});
+
+test("registry resolver: A/B select only their key, never singleton/another session", () => {
+	assert.equal(REWRITE_SERVICE_KEY, PUBLISHED_SERVICE_KEY);
+	assert.equal(REWRITE_SERVICE_REGISTRY_KEY, PUBLISHED_REGISTRY_KEY);
+	const a = fakeService({ activeProfile: () => "A" });
+	const b = fakeService({ activeProfile: () => "B" });
+	const holder = {
+		[REWRITE_SERVICE_KEY]: b,
+		[REWRITE_SERVICE_REGISTRY_KEY]: new Map([["A", a], ["B", b]]),
+	};
+	assert.equal(resolveMimicService(holder, "A"), a);
+	assert.equal(resolveMimicService(holder, "B"), b);
+	assert.equal(resolveMimicService(holder, "missing"), undefined);
+	assert.equal(resolveMimicService(holder), undefined, "registry requires explicit session id");
+
+	holder[REWRITE_SERVICE_REGISTRY_KEY].delete("A");
+	assert.equal(resolveMimicService(holder, "A"), undefined, "A shutdown must not borrow B");
+	holder[REWRITE_SERVICE_REGISTRY_KEY].clear();
+	assert.equal(resolveMimicService(holder, "B"), undefined, "empty registry must not use singleton");
+});
+
+test("registry resolver: malformed registry or keyed service fails open without fallback", () => {
+	const valid = fakeService();
+	const holder = { [REWRITE_SERVICE_KEY]: valid };
+	assert.equal(resolveMimicService(holder, "A"), valid, "old publisher works without registry");
+	for (const registry of [null, undefined, "nope", {}, { get: () => valid }]) {
+		holder[REWRITE_SERVICE_REGISTRY_KEY] = registry;
+		assert.equal(resolveMimicService(holder, "A"), undefined);
+	}
+	for (const candidate of [null, "nope", { ...valid, version: 99 }, { version: 1 }]) {
+		holder[REWRITE_SERVICE_REGISTRY_KEY] = new Map([["A", candidate], ["B", valid]]);
+		assert.equal(resolveMimicService(holder, "A"), undefined);
+		assert.equal(resolveMimicService(holder, "B"), valid);
+	}
+	Object.defineProperty(holder, REWRITE_SERVICE_REGISTRY_KEY, {
+		configurable: true,
+		get() { throw new Error("registry boom"); },
+	});
+	assert.equal(resolveMimicService(holder, "A"), undefined);
+	delete holder[REWRITE_SERVICE_REGISTRY_KEY];
+	holder[REWRITE_SERVICE_KEY] = { get version() { throw new Error("service boom"); } };
+	assert.equal(resolveMimicService(holder, "A"), undefined);
+	for (const invalid of [null, false, 42, "nope"]) {
+		assert.equal(resolveMimicService(invalid, "A"), undefined);
+	}
+});
+
+test("default wrappers use ctx session id, keep A/B isolated across reload and shutdown", async () => {
+	const serviceFor = (key) => createRewriteService({
+		activeProfile: () => key,
+		inactiveReason: () => "off",
+		applyHeaders: (headers) => { headers["x-session"] = key; },
+		applyPayload: (payload) => ({ ...payload, session: key }),
+	});
+	const a = serviceFor("A");
+	const b = serviceFor("B");
+	publishRewriteService(a, "A");
+	publishRewriteService(b, "B");
+	const ctxA = { sessionManager: { getSessionId: () => "A" } };
+	const ctxB = { sessionManager: { getSessionId: () => "B" } };
+	const delegateA = fakeDelegate();
+	const delegateB = fakeDelegate();
+	const streamA = createRewritingStreamFn({ piSessionId: ctxA.sessionManager.getSessionId(), delegate: delegateA });
+	const streamB = createRewritingStreamFn({ piSessionId: ctxB.sessionManager.getSessionId(), delegate: delegateB });
+	streamA(MODEL, { messages: [] }, options());
+	streamB(MODEL, { messages: [] }, options());
+	const sentA = delegateA.calls[0].options;
+	const sentB = delegateB.calls[0].options;
+	assert.equal(sentA.headers["x-session"], "A");
+	assert.equal(sentB.headers["x-session"], "B");
+
+	const nextA = serviceFor("A-reloaded");
+	publishRewriteService(nextA, "A");
+	clearRewriteService(a, "A");
+	assert.deepEqual(await sentB.onPayload({ keep: true }, MODEL), { keep: true, session: "B" });
+	assert.deepEqual(await sentA.onPayload({ keep: true }, MODEL), { keep: true, session: "A" });
+	streamA(MODEL, { messages: [] }, options());
+	assert.equal(delegateA.calls[1].options.headers["x-session"], "A-reloaded");
+	assert.deepEqual(await delegateA.calls[1].options.onPayload({}, MODEL), { session: "A-reloaded" });
+
+	clearRewriteService(nextA, "A");
+	const original = options();
+	streamA(MODEL, { messages: [] }, original);
+	assert.equal(delegateA.calls[2].options, original, "missing A must not borrow B");
+	assert.equal(activeMimicProfile(undefined, "A"), null);
+	assert.equal(activeMimicProfile(undefined, "B"), "B");
+	assert.equal(activeMimicProfile(), null, "unscoped compact-model must not pick another session");
+
+	const unscopedDelegate = fakeDelegate();
+	createRewritingStreamFn({ delegate: unscopedDelegate })(MODEL, {}, original);
+	assert.equal(unscopedDelegate.calls[0].options, original);
+});
+
+test("default explicit-session wrapper remains compatible with legacy v1 singleton publishers", async () => {
+	const service = fakeService();
+	publishRewriteService(service);
+	const delegate = fakeDelegate();
+	const stream = createRewritingStreamFn({ piSessionId: "A", delegate });
+	stream(MODEL, {}, options());
+	assert.equal(delegate.calls[0].options.headers["user-agent"], "codex_cli_rs/0.144.4");
+	assert.deepEqual(await delegate.calls[0].options.onPayload({}, MODEL), { prompt_cache_key: "sess-1" });
+	assert.equal(activeMimicProfile(undefined, "A"), "codex");
+	assert.equal(activeMimicProfile(), "codex");
+});
+
+test("per-invocation snapshot keeps profile/session/turn consistent through async payload hooks", async () => {
+	let state = { profile: "codex", session: "A" };
+	let snapshots = 0;
+	let resolves = 0;
+	const liveEvents = [];
+	const capturedEvents = [];
+	const liveHooks = {
+		activeProfile: () => { liveEvents.push("active"); return state.profile; },
+		inactiveReason: () => "off",
+		applyHeaders: () => { liveEvents.push("headers"); },
+		applyPayload: (payload) => { liveEvents.push("payload"); return payload; },
+		snapshot() {
+			const { profile, session } = state;
+			const turn = `request-${++snapshots}`;
+			return {
+				activeProfile: () => profile,
+				inactiveReason: () => "off",
+				applyHeaders: (headers) => {
+					capturedEvents.push(["headers", turn]);
+					Object.assign(headers, { "x-profile": profile, "x-session": session, "x-turn": turn });
+				},
+				applyPayload: (payload) => {
+					capturedEvents.push(["payload", turn]);
+					return { ...payload, profile, session, turn };
+				},
+			};
+		},
+	};
+	let published = createRewriteService(liveHooks);
+	const delegate = fakeDelegate();
+	const stream = createRewritingStreamFn({
+		resolveService: () => { resolves++; return published; },
+		delegate,
+	});
+	let release;
+	const waiting = new Promise((resolve) => { release = resolve; });
+	const firstOptions = {
+		...options(),
+		onPayload: async (payload) => {
+			await waiting;
+			return { ...payload, previous: true };
+		},
+	};
+	stream(MODEL, {}, firstOptions);
+	stream(MODEL, {}, options());
+	const [first, second] = delegate.calls.map((call) => call.options);
+	assert.equal(first.headers["x-turn"], "request-1");
+	assert.equal(second.headers["x-turn"], "request-2");
+	assert.equal(firstOptions.headers["x-turn"], undefined, "caller options stay untouched");
+
+	const firstPayload = first.onPayload({ keep: true }, MODEL);
+	state = { profile: "claude-code", session: "B" };
+	published = fakeService({ activeProfile: () => null });
+	release();
+	assert.deepEqual(await second.onPayload({}, MODEL), {
+		profile: "codex", session: "A", turn: "request-2",
+	});
+	assert.deepEqual(await firstPayload, {
+		keep: true, previous: true, profile: "codex", session: "A", turn: "request-1",
+	});
+	assert.deepEqual(capturedEvents, [
+		["headers", "request-1"], ["headers", "request-2"],
+		["payload", "request-2"], ["payload", "request-1"],
+	]);
+	assert.deepEqual(liveEvents, [], "headers/body/activation use only captured hooks");
+	assert.equal(resolves, 2);
+	assert.equal(snapshots, 2, "exactly one snapshot per stream invocation, none during onPayload");
+});
+
+test("snapshot active profile controls rewriting; status does not snapshot or mint request ids", () => {
+	let snapshots = 0;
+	const captured = fakeService({ activeProfile: () => null });
+	const published = fakeService({ snapshot: () => { snapshots++; return captured; } });
+	assert.equal(activeMimicProfile(() => published), "codex");
+	assert.equal(snapshots, 0);
+	const delegate = fakeDelegate();
+	const original = options();
+	createRewritingStreamFn({ resolveService: () => published, delegate })(MODEL, {}, original);
+	assert.equal(delegate.calls[0].options, original);
+	assert.equal(snapshots, 1);
+	assert.deepEqual(published.events, []);
+	assert.deepEqual(captured.events, []);
+});
+
+test("optional snapshot returning nullish falls back to the original v1 service", () => {
+	for (const value of [undefined, null]) {
+		const published = fakeService({ snapshot: () => value });
+		const delegate = fakeDelegate();
+		createRewritingStreamFn({ resolveService: () => published, delegate })(MODEL, {}, options());
+		assert.equal(delegate.calls[0].options.headers["user-agent"], "codex_cli_rs/0.144.4");
+		assert.equal(published.events.length, 1);
+	}
+});
+
+test("snapshot/resolver failure passes through once, without using live rewrite hooks", () => {
+	const published = fakeService({ snapshot: () => { throw new Error("snapshot boom"); } });
+	const delegate = fakeDelegate();
+	const original = options();
+	createRewritingStreamFn({ resolveService: () => published, delegate })(MODEL, {}, original);
+	createRewritingStreamFn({ resolveService: () => { throw new Error("resolve boom"); }, delegate })(MODEL, {}, original);
+	assert.equal(delegate.calls.length, 2);
+	for (const call of delegate.calls) assert.equal(call.options, original);
+	assert.deepEqual(published.events, []);
+});
+
+test("delegate exceptions are not mistaken for rewrite failures or retried", () => {
+	for (const service of [undefined, fakeService({ activeProfile: () => null }), fakeService()]) {
+		let calls = 0;
+		const stream = createRewritingStreamFn({
+			resolveService: () => service,
+			delegate: () => { calls++; throw new Error("delegate boom"); },
+		});
+		assert.throws(() => stream(MODEL, {}, options()), /delegate boom/);
+		assert.equal(calls, 1);
+	}
 });

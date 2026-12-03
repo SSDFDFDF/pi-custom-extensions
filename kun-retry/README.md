@@ -11,9 +11,8 @@ Local Pi extension that replaces `@narumitw/pi-retry`.
 - **Extra HTTP status codes** in provider `errorMessage` (e.g. 401, 403, Cloudflare 520–524)
 - **Extra error regex patterns**
 - **Legacy transport matchers** (empty-detail Unknown error, Codex WS limit, OpenAI Responses premature stream end, WebSocket stream closed before completion, no response body, network errno, bad gateway)
-- **Stall stream watchdog** (default 90s) — aborts only the stalled provider stream
-  (never `ctx.abort()`), so Pi's auto-retry still engages instead of treating the
-  stall as a user cancel
+- **Stall stream watchdog** (default 90s) — cancels only the stalled request's child
+  `AbortController`, preserving the parent run signal so Pi's auto-retry still engages
 - **Empty-response retry** — a completed-but-empty assistant turn (HTTP 200, no answer text and no tool calls; thinking-only turns count as empty too) is rewritten into a retryable error so Pi retries it
 - **Candidate-model rotation** — set a pool of provider/model candidates and kun-retry switches the session model after N consecutive retryable errors, cycling through the used + candidate models (see below)
 - **`/retry-nl`** — unlimited mode: *any* assistant error becomes retryable, with a huge `maxRetries` written to settings
@@ -33,7 +32,9 @@ Remove the old package:
 cd ~/.pi/agent/npm && npm uninstall @narumitw/pi-retry
 ```
 
-**When upgrading from 0.2.x, restart the Pi process once.** Old prototype wrappers cannot be fully removed by `/reload`; the new adapter neutralizes their legacy globals, but restarting gives a clean runtime. Subsequent reloads of this version are supported.
+Keep the sibling `../shared/` directory alongside this extension: its request runtime and control modules are shared with stream-tail-guard. Kun-retry enables its own request binding and works without stream-tail-guard loaded.
+
+Restart once when upgrading from an implementation that patched run cancellation. Legacy soft-abort globals and wrappers are not migrated. Subsequent reloads of this version are supported.
 
 Reload or restart each host process that loads this extension; files on disk do not hot-update already running sessions.
 
@@ -113,7 +114,7 @@ Reload or restart each host process that loads this extension; files on disk do 
 
 `/retry off` preserves the existing behavior: it disables this extension's matching, empty-response conversion, watchdog and constant mode; it does **not** disable Pi's ordinary transient-error retry.
 
-### Why the watchdog must not call `ctx.abort()`
+### Request cancellation and user cancellation
 
 `AgentSession.abort()` is Pi's *user-cancelled* path: it sets
 `_agentRunAbortRequested = true`, and `_handlePostAgentRun()` checks that flag before
@@ -122,7 +123,9 @@ watchdog built on `ctx.abort()` therefore writes a perfectly retryable-looking e
 message and Pi still refuses to retry it — which looked like "matched but never
 retried".
 
-A narrow SDK adapter registers sessions by the **SessionManager object's identity** at `_bindExtensionCore` (construction and reload) and `bindExtensions`. The registry holds a weak owner reference, checks replacement ownership, and rolls back failed binding. The watchdog captures the owner and request signal, then calls only that owner's `agent.abort()`; it never intercepts `AgentSession.abort()` or calls `ctx.abort()`.
+A narrow SDK adapter registers sessions by the **SessionManager object's identity** at `_bindExtensionCore` (construction and reload) and `bindExtensions`. The registry holds a weak owner reference, checks replacement ownership, and rolls back failed binding. A shared request bridge wraps `ModelRuntime.streamSimple`, routing a request only when both `options.onPayload === session.agent.onPayload` and `options.signal === session.agent.signal`. It preserves `agent.streamFunction` and its authentication identity.
+
+Each owned request gets a fresh child `AbortController`, linked to the parent run signal. The watchdog calls the registered child's cancellation handle; it never calls `agent.abort()`, `AgentSession.abort()` or `ctx.abort()`. Handles live in a shared WeakMap under `Symbol.for("pi.requestControl")`. Cancellation requires exactly one registered request, a matching current parent signal, and no user cancellation. Unknown owners, overlapping requests, already-aborted signals and missing handles are rejected. The bridge unregisters the request when its stream result settles; cleanup tokens prevent a stale cleanup from deleting another registration.
 
 This leaves the user-cancel flag untouched and avoids restoring steering/follow-up queues into the editor. Escape, Ctrl+C and session switch retain their normal cancellation behavior. User cancellation wins over a pending watchdog marker. Shutdown disposes timers and unregisters only its own hooks, so a late cleanup cannot remove a replacement's registration.
 
@@ -173,9 +176,9 @@ npm run check
 tsc -p tsconfig.json
 ```
 
-Use a Node version supporting `--experimental-strip-types` (validated with Node 22.23.1 and installed Pi SDK 1.5.2). The suite covers identity/owner isolation, stale UI exceptions, shutdown/reload, abort races, native budgets and large-exponent constant delays. Complete SDK tests use only a local synthetic provider and temporary configuration/auth/session files; they verify recovery omission in both live and reopened session projections without network calls.
+Use a Node build supporting `--experimental-strip-types` (validated with Node 22.23.1). The suite covers identity/owner isolation, stale UI exceptions, shutdown/reload, native budgets and large-exponent constant delays. Request-control tests verify parent preservation, child cancellation, fresh retry signals, simultaneous sessions, overlapping-request refusal, user-cancel races and token-owned cleanup. Complete SDK tests use only a local synthetic provider and temporary configuration/auth/session files; they verify recovery omission in both live and reopened session projections without network calls, and assert that watchdog retries never invoke `agent.abort()`.
 
-Real HTTP/provider decoding, OAuth and compaction integrations are not simulated by these tests. The `_bindExtensionCore` discovery hook and `_prepareRetry` adapter remain private SDK dependencies; rerun tests after Pi upgrades. An unavailable adapter degrades to core retry with a warning rather than guessing session ownership.
+Real HTTP/provider decoding, OAuth and compaction integrations are not simulated by these tests. The `_bindExtensionCore` discovery hook, `ModelRuntime.streamSimple` routing contract and `_prepareRetry` adapter remain SDK dependencies; rerun tests after Pi upgrades. An unavailable request adapter leaves the stalled stream untouched, while ordinary core retry remains available.
 
 ## Stall flag / env
 

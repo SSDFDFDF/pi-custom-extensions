@@ -3,7 +3,8 @@
  *
  * Rewrites outgoing provider HTTP headers (and optionally top-level request-body
  * fields) so pi presents itself as another client — e.g. OpenAI Codex CLI
- * (codex_cli_rs) or Anthropic Claude Code (claude-cli / tengu).
+ * (codex_cli_rs), Anthropic Claude Code (claude-cli / tengu), or the
+ * Antigravity CLI-shaped User-Agent used by gateway compatibility tests.
  *
  * Purpose: interop with a self-hosted gateway/relay that gates on a specific
  * client identity. This only touches HTTP headers and request-body JSON. It does
@@ -14,24 +15,26 @@
  * Commands:
  *   /mimic                 show status
  *   /mimic on|off          master switch
- *   /mimic use <profile>   activate a profile (codex | codex-lite | claude-code | off)
+ *   /mimic use <profile>   activate a profile (codex | codex-lite | claude-code | antigravity | off)
  *   /mimic list            list profiles
  *   /mimic show [profile]  print a profile's resolved headers/body/prompt mode
- *   /mimic reset-ids       replace all managed identities for this conversation
+ *   /mimic reset-config    copy the global template into the current session
+ *   /mimic reset-ids       reset conversation identities/config and refresh npm versions
  *   /mimic ids             show current identities
  *   /mimic prompt [...]    system-prompt control:
  *                            /mimic prompt                       show config (all levels)
- *                            /mimic prompt <off|neutral>         set the global default
+ *                            /mimic prompt <off|neutral>         set this session's fallback
  *                            /mimic prompt <profile> <inherit|off|neutral|file> [path]
  *   /mimic update [name]   pull latest version from npm and refresh {version}
  *
  * System prompt: this extension also owns pi's system prompt via
  * before_agent_start (folding in the old standalone neutral-system-prompt.ts).
  * The active profile's systemPrompt spec wins unless it is "inherit", in which
- * case the global MimicConfig.systemPrompt applies (default: neutral rewrite).
+ * case the session's MimicConfig.systemPrompt applies (default: neutral rewrite).
+ * Global config is only a template; /mimic defaults explicitly edits that template.
  *
  * Flag:
- *   --mimic <profile>      activate a profile for this launch (session-only)
+ *   --mimic <profile>      temporarily select a profile in the startup conversation
  */
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -43,9 +46,9 @@ import {
 	advanceWindowChain,
 	createInitialIdentityState,
 	ensureCodexIdentity,
+	extractSessionIdFromPath,
 	loadIdentityStore,
 	persistIdentityState,
-	recordFromState,
 	resolveCodexIdentityOnSessionStart,
 	rotateIdentityState,
 	saveIdentityStore,
@@ -55,6 +58,7 @@ import {
 } from "./codex-identity.ts";
 import { applyCodexResponsesLite } from "./codex-lite.ts";
 import {
+	DEFAULT_CONFIG,
 	formatStatus,
 	loadConfig,
 	saveConfig,
@@ -71,10 +75,17 @@ import {
 	type ClientMimicRewriteService,
 	type RewriteModelInfo,
 } from "./rewrite-service.ts";
-import { applySystemPrompt, effectiveSpec } from "./system-prompt.ts";
-import { formatUpdateResults, updateVersions } from "./update.ts";
 import {
-	registerClaudeCodeWrappers,
+	initializeSessionConfig,
+	loadSessionConfig,
+	replaceSessionConfig,
+	saveSessionConfig,
+	sessionConfigPath,
+} from "./session-config.ts";
+import { applySystemPrompt, effectiveSpec } from "./system-prompt.ts";
+import { applyVersionUpdates, formatUpdateResults, updateVersions } from "./update.ts";
+import {
+	createClaudeCodeWrapperSync,
 	type WrapperOptions,
 } from "./provider-wrap.ts";
 
@@ -87,35 +98,36 @@ const RESET_TEMPLATE_KEYS = new Set([
 
 export default function clientMimic(pi: ExtensionAPI) {
 	pi.registerFlag(FLAG, {
-		description: "Activate a client-mimic profile for this launch (e.g. codex, claude-code, off).",
+		description: "Temporarily select a client-mimic profile for the startup conversation.",
 		type: "string",
 	});
 
 	let cfg: MimicConfig = loadConfig();
-	// Flag override lives only in memory for this launch; it does not rewrite the file.
-	let flagOverride: string | undefined;
-	// The launch flag is honored once. After the first session_start (or after the
-	// user runs /mimic use, which clears the override), later sessions must not
-	// resurrect the flag and silently override an explicit config choice.
-	let flagConsumed = false;
+	let sessionKey = "";
+	let configReady = false;
+	let launchProfile: string | undefined;
+	let commandBusy = false;
+	let requestRewrite: ClientMimicRewriteService | undefined;
 	// Codex and Claude identities stored together per Pi conversation.
 	const identityStore: CodexIdentityStore = { byPiSession: {} };
 	let identity: CodexIdentityState = createInitialIdentityState("");
 
 	const refresh = () => {
-		cfg = loadConfig();
-		return cfg;
+		if (!sessionKey) return;
+		const stored = loadSessionConfig(sessionKey);
+		if (!stored) throw new Error("Session configuration is missing; run /reload.");
+		cfg = stored;
+		configReady = true;
+		if (launchProfile && launchProfile !== "off" && !Object.hasOwn(cfg.profiles, launchProfile)) {
+			launchProfile = undefined;
+		}
 	};
 
-	/** Effective active key: flag override wins, else config. */
-	const effectiveActive = (): string => {
-		if (flagOverride !== undefined) return flagOverride;
-		return cfg.active;
-	};
+	const effectiveActive = (): string => launchProfile ?? cfg.active;
 
-	/** Effective profile honoring the flag override. */
+	/** Effective profile comes only from this conversation's snapshot. */
 	const effectiveProfile = (): MimicProfile | null => {
-		if (!cfg.enabled) return null;
+		if (!configReady || !cfg.enabled) return null;
 		const key = effectiveActive();
 		if (key === "off") return null;
 		return cfg.profiles[key] ?? null;
@@ -127,27 +139,25 @@ export default function clientMimic(pi: ExtensionAPI) {
 	};
 
 	/** Session id exposed in headers/body: Claude profile wants v4; Codex keeps tree ids. */
-	const headerSessionId = (profile: MimicProfile): string => {
-		if (!profile.ensureCodexIdentity && (profile.ensureMetadataUserId || profile.prependBillingSystem ||
-			Object.keys(profile.headers).some((name) => name.toLowerCase() === "x-claude-code-session-id"))) {
-			return identity.claudeSessionId;
-		}
-		return identity.sessionId;
-	};
+	const isClaudeProfile = (profile: MimicProfile): boolean =>
+		!profile.ensureCodexIdentity && (profile.ensureMetadataUserId || profile.prependBillingSystem ||
+			Object.keys(profile.headers).some((name) => name.toLowerCase() === "x-claude-code-session-id"));
+	const headerSessionId = (profile: MimicProfile): string =>
+		isClaudeProfile(profile) ? identity.claudeSessionId : identity.sessionId;
 
-	const templateCtx = (profile: MimicProfile): TemplateContext => {
-		const sessionId = headerSessionId(profile);
+	const templateCtx = (profile: MimicProfile, ids = identity): TemplateContext => {
+		const sessionId = isClaudeProfile(profile) ? ids.claudeSessionId : ids.sessionId;
 		return {
 			version: profile.version,
 			sessionId,
-			threadId: identity.threadId,
-			parentThreadId: identity.parentThreadId,
-			windowId: identity.windowId,
-			firstWindowId: identity.firstWindowId,
-			previousWindowId: identity.previousWindowId,
-			windowNumber: identity.windowNumber,
-			turnId: identity.turnId,
-			installationId: identity.installationId,
+			threadId: ids.threadId,
+			parentThreadId: ids.parentThreadId,
+			windowId: ids.windowId,
+			firstWindowId: ids.firstWindowId,
+			previousWindowId: ids.previousWindowId,
+			windowNumber: ids.windowNumber,
+			turnId: ids.turnId,
+			installationId: ids.installationId,
 			uuid: () => crypto.randomUUID(),
 			uuidV7: () => uuidV7(),
 			vars: Object.fromEntries(Object.entries(profile.templateVars).filter(([key]) =>
@@ -158,7 +168,7 @@ export default function clientMimic(pi: ExtensionAPI) {
 	const updateFooter = (ctx: Pick<ExtensionContext, "hasUI" | "ui">) => {
 		if (!ctx.hasUI) return;
 		const key = effectiveActive();
-		if (!cfg.enabled || key === "off" || !cfg.profiles[key]) {
+		if (!configReady || !cfg.enabled || key === "off" || !cfg.profiles[key]) {
 			ctx.ui.setStatus(STATUS_KEY, undefined);
 			return;
 		}
@@ -173,7 +183,7 @@ export default function clientMimic(pi: ExtensionAPI) {
 	 * Options are resolved afresh per request so resets and on/off apply without
 	 * nested registrations or stale session snapshots.
 	 */
-	const registeredWrappers = new Set<string>();
+	const syncWrappers = createClaudeCodeWrapperSync(pi);
 	const currentWrapOptions = (): WrapperOptions | null => {
 		const profile = effectiveProfile();
 		if (!profile || (!profile.ensureMetadataUserId && !profile.prependBillingSystem)) return null;
@@ -189,19 +199,10 @@ export default function clientMimic(pi: ExtensionAPI) {
 			templateContext: templateCtx(profile),
 		};
 	};
-	const maybeRegisterWrappers = (ctx: Pick<ExtensionContext, "hasUI" | "ui">) => {
-		if (!currentWrapOptions()) return;
-		const ids = cfg.wrapProviders.filter((id) => !registeredWrappers.has(id));
-		if (!ids.length) return;
-		const wrapped: string[] = [];
-		const skipped: string[] = [];
-		for (const id of ids) {
-			const result = registerClaudeCodeWrappers(pi, [id], () =>
-				cfg.wrapProviders.includes(id) ? currentWrapOptions() : null);
-			wrapped.push(...result.wrapped);
-			skipped.push(...result.skipped);
-		}
-		for (const id of wrapped) registeredWrappers.add(id);
+	const syncProviderWrappers = (ctx: Pick<ExtensionContext, "hasUI" | "ui" | "modelRegistry">) => {
+		// Never install an irreversible provider overlay without registry ownership.
+		if (!ctx.modelRegistry) return;
+		const { wrapped, restored, skipped } = syncWrappers(ctx.modelRegistry, cfg.wrapProviders, currentWrapOptions);
 		if (ctx.hasUI) {
 			if (wrapped.length) {
 				ctx.ui.notify(
@@ -209,8 +210,9 @@ export default function clientMimic(pi: ExtensionAPI) {
 					"info",
 				);
 			}
+			if (restored.length) ctx.ui.notify(`client-mimic: restored provider dispatch for ${restored.join(", ")}`, "info");
 			for (const id of skipped) {
-				ctx.ui.notify(`client-mimic: failed to wrap provider "${id}"`, "warning");
+				ctx.ui.notify(`client-mimic: cannot safely wrap/restore provider "${id}" (native, missing, or owned by another extension)`, "warning");
 			}
 		}
 	};
@@ -218,7 +220,11 @@ export default function clientMimic(pi: ExtensionAPI) {
 	// ── Lifecycle ────────────────────────────────────────────────────────────
 
 	pi.on("session_start", (event, ctx) => {
-		refresh();
+		if (sessionKey) clearRewriteService(rewriteService, sessionKey);
+		sessionKey = ctx.sessionManager.getSessionId();
+		configReady = false;
+		launchProfile = undefined;
+		requestRewrite = undefined;
 		try {
 			identityStore.byPiSession = loadIdentityStore().byPiSession;
 		} catch (err) {
@@ -230,19 +236,26 @@ export default function clientMimic(pi: ExtensionAPI) {
 		identity = resolveCodexIdentityOnSessionStart(event, ctx.sessionManager, identityStore);
 		persistCurrentIdentity();
 
-		if (!flagConsumed) {
-			flagConsumed = true;
-			const flagValue = pi.getFlag(FLAG);
+		try {
+			const parentPath = ctx.sessionManager.getHeader()?.parentSession
+				?? (event.reason === "fork" ? event.previousSessionFile : undefined);
+			cfg = initializeSessionConfig(sessionKey, extractSessionIdFromPath(parentPath));
+			configReady = true;
+			// Reload and session replacement restore the saved configuration.
+			const flagValue = event.reason === "startup" ? pi.getFlag(FLAG) : undefined;
 			if (typeof flagValue === "string" && flagValue.trim()) {
-				const v = flagValue.trim();
-				if (v === "off" || cfg.profiles[v]) {
-					flagOverride = v;
+				const target = flagValue.trim().toLowerCase();
+				if (target === "off" || Object.hasOwn(cfg.profiles, target)) {
+					launchProfile = target;
 				} else if (ctx.hasUI) {
-					ctx.ui.notify(`client-mimic: unknown profile "${v}" from --mimic; ignoring.`, "warning");
+					ctx.ui.notify(`client-mimic: unknown profile "${target}" from --mimic; ignoring.`, "warning");
 				}
 			}
+		} catch (err) {
+			configReady = false;
+			if (ctx.hasUI) ctx.ui.notify(`client-mimic: session config unavailable; mimic disabled: ${err instanceof Error ? err.message : String(err)}`, "error");
 		}
-
+		publishRewriteService(rewriteService, sessionKey);
 		updateFooter(ctx);
 
 		// Provider-level wrapping: when a Claude-Code-shaped profile is active and
@@ -250,7 +263,7 @@ export default function clientMimic(pi: ExtensionAPI) {
 		// `streamSimple` so the body patches (incl. the thinking+output_config
 		// identity pair) also take effect during compaction, which calls the
 		// provider's `streamSimple` directly and skips `before_provider_request`.
-		maybeRegisterWrappers(ctx);
+		syncProviderWrappers(ctx);
 
 		if (ctx.hasUI) {
 			const p = effectiveProfile();
@@ -283,11 +296,14 @@ export default function clientMimic(pi: ExtensionAPI) {
 	// Unpublish the shared service when this instance is torn down (quit, reload,
 	// or session replacement). The identity check keeps a successor instance's
 	// freshly published service intact.
-	pi.on("session_shutdown", () => {
-		clearRewriteService(rewriteService);
+	pi.on("session_shutdown", (_event, ctx) => {
+		clearRewriteService(rewriteService, sessionKey);
+		sessionKey = "";
+		configReady = false;
+		launchProfile = undefined;
+		requestRewrite = undefined;
+		if (ctx.modelRegistry) syncWrappers(ctx.modelRegistry, [], null);
 	});
-
-	// ── Header rewrite ─────────────────────────────────────────────────────────
 
 	// ── Shared rewrite service (also used by other extensions) ───────────────
 
@@ -299,7 +315,7 @@ export default function clientMimic(pi: ExtensionAPI) {
 
 	/** Skip reason for diagnostics; null when a profile is active. */
 	const inactiveReason = (): string =>
-		!cfg.enabled ? "disabled" : effectiveActive() === "off" ? "active=off" : `unknown profile "${effectiveActive()}"`;
+		!configReady ? "session config unavailable" : !cfg.enabled ? "disabled" : effectiveActive() === "off" ? "active=off" : `unknown profile "${effectiveActive()}"`;
 
 	/**
 	 * Header rewrites for one outbound request. Mints a fresh Codex turn id (one
@@ -315,8 +331,7 @@ export default function clientMimic(pi: ExtensionAPI) {
 	};
 
 	/** Apply the configured body patches. Returns the original object when unchanged. */
-	const applyPayload = (input: unknown): unknown => {
-		const profile = effectiveProfile();
+	const applyPayload = (input: unknown, profile = effectiveProfile(), ids = identity): unknown => {
 		if (!profile) return input;
 		if (input === null || typeof input !== "object") return input;
 
@@ -332,7 +347,7 @@ export default function clientMimic(pi: ExtensionAPI) {
 
 		// 2. Claude Code metadata.user_id (JSON string with device/session).
 		if (profile.ensureMetadataUserId) {
-			if (ensureClaudeMetadata(payload, identity.deviceId, identity.claudeSessionId, true)) changed = true;
+			if (ensureClaudeMetadata(payload, ids.deviceId, ids.claudeSessionId, true)) changed = true;
 		}
 
 		// 3. Claude Code billing/identity system preamble.
@@ -347,15 +362,15 @@ export default function clientMimic(pi: ExtensionAPI) {
 		if (profile.ensureCodexIdentity && isCompatibleCodexPayload) {
 			if (
 				ensureCodexIdentity(payload, {
-					sessionId: identity.sessionId,
-					threadId: identity.threadId,
-					windowId: identity.windowId,
-					installationId: identity.installationId,
-					parentThreadId: identity.parentThreadId,
-					firstWindowId: identity.firstWindowId,
-					previousWindowId: identity.previousWindowId,
-					windowNumber: identity.windowNumber,
-					turnId: identity.turnId,
+					sessionId: ids.sessionId,
+					threadId: ids.threadId,
+					windowId: ids.windowId,
+					installationId: ids.installationId,
+					parentThreadId: ids.parentThreadId,
+					firstWindowId: ids.firstWindowId,
+					previousWindowId: ids.previousWindowId,
+					windowNumber: ids.windowNumber,
+					turnId: ids.turnId,
 				},
 				profile.codexResponsesLite ? "client_metadata" : "metadata",
 				)
@@ -372,39 +387,63 @@ export default function clientMimic(pi: ExtensionAPI) {
 		return changed ? payload : input;
 	};
 
-	const rewriteService: ClientMimicRewriteService = createRewriteService({
+	const snapshotRewrite = () => {
+		const profile = effectiveProfile();
+		const active = profile ? effectiveActive() : null;
+		const skipped = inactiveReason();
+		const previousIdentity = identity;
+		const ids = profile?.ensureCodexIdentity ? { ...previousIdentity, turnId: uuidV7() } : previousIdentity;
+		return {
+			activeProfile: () => active,
+			inactiveReason: () => skipped,
+			applyHeaders(headers: Record<string, string | null>) {
+				if (!profile) return;
+				if (profile.ensureCodexIdentity && identity === previousIdentity) identity = ids;
+				rewriteHeaders(headers, profile, templateCtx(profile, ids), true);
+			},
+			applyPayload: (payload: unknown) => applyPayload(payload, profile, ids),
+		};
+	};
+
+	const rewriteService = createRewriteService({
 		activeProfile: () => (effectiveProfile() ? effectiveActive() : null),
 		inactiveReason,
 		applyHeaders,
 		applyPayload,
+		snapshot: snapshotRewrite,
 	});
 
-	// Published before any request can run. Other extensions resolve it by the
-	// shared symbol (see rewrite-service.ts); absence is a supported state.
-	publishRewriteService(rewriteService);
-
-	// ── Header rewrite ─────────────────────────────────────────────────────────
-
+	// Both hooks use the same captured profile and identity. Compaction and
+	// probes take their own snapshots through the service.
 	pi.on("before_provider_headers", (event, ctx) => {
-		rewriteService.rewriteHeaders(event.headers, modelInfoOf(ctx));
+		requestRewrite = rewriteService.snapshot?.() ?? rewriteService;
+		requestRewrite.rewriteHeaders(event.headers, modelInfoOf(ctx));
 	});
-
-	// ── Body patch ───────────────────────────────────────────────────────────
 
 	pi.on("before_provider_request", (event, ctx) => {
-		const outcome = rewriteService.patchPayload(event.payload, modelInfoOf(ctx));
+		const service = requestRewrite ?? rewriteService;
+		requestRewrite = undefined;
+		const outcome = service.patchPayload(event.payload, modelInfoOf(ctx));
 		return outcome.payload !== event.payload ? outcome.payload : undefined;
 	});
 
 	// ── System prompt ──────────────────────────────────────────────────────────
 
 	pi.on("before_agent_start", (event, ctx) => {
-		// System-prompt handling is independent of the header master switch: even
-		// with mimic "off"/disabled, the global systemPrompt (neutral by default)
-		// still applies. effectiveProfile() returns null unless a profile is truly
-		// active, so the global spec governs in that case.
+		// Refresh only this conversation, once at the safe turn boundary. Changes
+		// made by another owner of the same conversation become visible next turn.
+		requestRewrite = undefined;
+		try {
+			refresh();
+		} catch (err) {
+			configReady = false;
+			if (ctx.hasUI) ctx.ui.notify(`client-mimic: cannot load session config; mimic disabled: ${err instanceof Error ? err.message : String(err)}`, "error");
+		}
+		syncProviderWrappers(ctx);
+		updateFooter(ctx);
+		// The session's fallback prompt is independent of its header switch.
 		const profile = effectiveProfile();
-		const spec = effectiveSpec(cfg, profile);
+		const spec = configReady ? effectiveSpec(cfg, profile) : { mode: "off" as const };
 		const result = applySystemPrompt(event.systemPrompt, spec);
 		if (result.warning && ctx.hasUI) {
 			ctx.ui.notify(`client-mimic: ${result.warning}`, "warning");
@@ -415,265 +454,233 @@ export default function clientMimic(pi: ExtensionAPI) {
 	// ── Commands ───────────────────────────────────────────────────────────────
 
 	pi.registerCommand("mimic", {
-		description:
-			"client-mimic: status | on | off | use <profile> | ids | reset-ids | show [profile] | update [name|all]",
+		description: "client-mimic: session-local use/on/off/prompt/update/reset; defaults edits the global template",
 		getArgumentCompletions: (prefix: string) => {
-			const subs = ["status", "on", "off", "use", "list", "show", "ids", "reset-ids", "update", "prompt", "help"];
-			const profiles = Object.keys(loadConfig().profiles);
-			const parts = prefix.split(/\s+/);
-			let items: { value: string; label: string }[];
-			if (parts.length <= 1) {
-				items = subs.map((s) => ({ value: s, label: s }));
-			} else if (parts[0] === "use" || parts[0] === "show") {
-				items = [...profiles, "off"].map((p) => ({ value: `${parts[0]} ${p}`, label: p }));
-			} else if (parts[0] === "update") {
-				items = ["all", ...profiles].map((p) => ({ value: `update ${p}`, label: p }));
-			} else if (parts[0] === "prompt") {
-				// `/mimic prompt <mode>` sets the global default; `/mimic prompt <profile> <mode>`
-				// targets one profile. Offer both global modes and profile names at depth 2.
-				if (parts.length <= 2) {
-					items = ["off", "neutral", ...profiles].map((m) => ({ value: `prompt ${m}`, label: m }));
-				} else if (profiles.includes(parts[1])) {
-					items = ["inherit", "off", "neutral", "file"].map((m) => ({
-						value: `prompt ${parts[1]} ${m}`,
-						label: m,
-					}));
-				} else {
-					return null;
-				}
-			} else {
-				return null;
-			}
-			const filtered = items.filter((i) => i.value.startsWith(prefix));
-			return filtered.length ? filtered : null;
+			const isDefaults = prefix.startsWith("defaults ");
+			const lead = isDefaults ? "defaults " : "";
+			const local = isDefaults ? prefix.slice(lead.length) : prefix;
+			const subs = isDefaults
+				? ["status", "on", "off", "use", "list", "show", "update", "prompt", "reset"]
+				: ["status", "on", "off", "use", "list", "show", "ids", "reset-ids", "reset-config", "update", "prompt", "defaults", "help"];
+			const profiles = Object.keys(isDefaults ? loadConfig().profiles : cfg.profiles);
+			const parts = local.split(/\s+/);
+			let values: string[];
+			if (parts.length <= 1) values = subs;
+			else if (parts[0] === "use" || parts[0] === "show") values = [...profiles, "off"].map((p) => `${parts[0]} ${p}`);
+			else if (parts[0] === "update") values = ["all", ...profiles].map((p) => `update ${p}`);
+			else if (parts[0] === "prompt" && parts.length <= 2) values = ["off", "neutral", ...profiles].map((p) => `prompt ${p}`);
+			else if (parts[0] === "prompt" && profiles.includes(parts[1])) values = ["inherit", "off", "neutral", "file"].map((m) => `prompt ${parts[1]} ${m}`);
+			else return null;
+			const items = values.map((value) => ({ value: lead + value, label: value })).filter((item) => item.value.startsWith(prefix));
+			return items.length ? items : null;
 		},
 		handler: async (args, ctx) => {
-			refresh();
-			const raw = (args ?? "").trim();
-			const [cmd, ...rest] = raw.split(/\s+/);
+			const parts = (args ?? "").trim().split(/\s+/);
+			const defaults = parts[0]?.toLowerCase() === "defaults";
+			if (defaults) parts.shift();
+			const sub = (parts.shift() ?? "").toLowerCase();
+			const rest = parts;
 			const restJoined = rest.join(" ").trim();
-			const sub = (cmd ?? "").toLowerCase();
+			const scope = defaults ? "global defaults (new sessions only)" : "current session";
 
-			if (!sub || sub === "status" || sub === "show") {
-				if (sub === "show" && restJoined) {
-					showProfile(ctx, restJoined);
-					return;
-				}
-				const overrideNote =
-					flagOverride !== undefined ? `\n(flag override active: --mimic ${flagOverride})` : "";
-				ctx.ui.notify(`${formatStatus(cfg)}${overrideNote}`, "info");
-				return;
-			}
-
-			if (sub === "ids") {
-				ctx.ui.notify(identitySummary(), "info");
-				return;
-			}
-
-			if (sub === "reset-ids") {
-				if (restJoined) {
-					ctx.ui.notify("Usage: /mimic reset-ids (current conversation only)", "error");
-					return;
-				}
-				// Never change identity between the headers and body of an active turn.
-				if (!ctx.isIdle() || ctx.hasPendingMessages()) {
-					ctx.ui.notify("client-mimic: wait for the current turn and queued messages to finish before resetting IDs.", "warning");
-					return;
-				}
-				if (ctx.sessionManager.getSessionId() !== identity.piSessionKey) {
-					ctx.ui.notify("client-mimic: session changed; run /reload before resetting IDs.", "error");
-					return;
-				}
-				const next = rotateIdentityState(identity);
-				const staged: CodexIdentityStore = { byPiSession: {} };
-				persistIdentityState(staged, next);
-				try {
-					saveIdentityStore(staged, undefined, { onlyKey: next.piSessionKey, strict: true });
-				} catch (err) {
-					ctx.ui.notify(`client-mimic: IDs unchanged; could not save: ${err instanceof Error ? err.message : String(err)}`, "error");
-					return;
-				}
-				identity = next;
-				identityStore.byPiSession[next.piSessionKey] = recordFromState(next);
+			if (sub === "help") {
 				ctx.ui.notify([
-					"client-mimic: current conversation identities reset and saved. Effective on the next request.",
-					"Pi session ID/history, other conversations and machine identity files are unchanged.",
-					"Old parent/window links cleared; gateway prompt cache may be cold.",
-					identitySummary(),
+					"Ordinary /mimic commands affect only the current Pi conversation, including versions and prompts.",
+					"/mimic status | list     show session config + global default selection",
+					"/mimic on | off          session master switch",
+					"/mimic use <profile>     activate codex | codex-lite | claude-code | antigravity | off in this session",
+					"/mimic ids               show current session/thread/window/device IDs",
+					"/mimic reset-ids         reset conversation IDs and mimic config to built-ins; refresh npm-backed client versions (session only)",
+					"/mimic reset-config      copy global defaults into this session; keep identities",
+					"/mimic show [profile]    print resolved session headers + body flags",
+					"/mimic prompt            show session prompt settings",
+					"/mimic prompt <off|neutral>  set this session's fallback prompt",
+					"/mimic prompt <profile> <inherit|off|neutral|file> [path]  session profile prompt",
+					"/mimic update [name|all] refresh this session's npm-backed versions; Antigravity CLI is manual",
+					"/mimic defaults [status|use <profile>|on|off|prompt ...|update [name|all]|reset]  edit global template only",
+					"flag: --mimic <profile>  temporarily selects the startup conversation's profile in memory",
 				].join("\n"), "info");
 				return;
 			}
-
-			if (sub === "on" || sub === "enable") {
-				cfg = saveConfig({ enabled: true });
-				maybeRegisterWrappers(ctx);
-				updateFooter(ctx);
-				ctx.ui.notify(`client-mimic enabled (active: ${cfg.active})`, "info");
+			const mutation = ["on", "off", "enable", "disable", "use", "profile", "update", "reset-ids", "reset-config", "reset"].includes(sub)
+				|| (sub === "prompt" && !!restJoined);
+			const sessionIsIdle = () => ctx.isIdle() && !ctx.hasPendingMessages();
+			if (commandBusy || (mutation && !defaults && !sessionIsIdle())) {
+				ctx.ui.notify("client-mimic: wait for the current turn, queued messages, and configuration update to finish before changing settings.", "warning");
 				return;
 			}
-
-			if (sub === "off" || sub === "disable") {
-				cfg = saveConfig({ enabled: false });
-				updateFooter(ctx);
-				ctx.ui.notify("client-mimic disabled", "info");
+			const key = sessionKey; // Never let an async registry reply write to a successor session.
+			if (mutation && !defaults && (!key || ctx.sessionManager.getSessionId() !== key || identity.piSessionKey !== key)) {
+				ctx.ui.notify("client-mimic: session changed or not initialized; run /reload before changing settings.", "error");
 				return;
 			}
-
-			if (sub === "use" || sub === "profile") {
-				const target = restJoined.toLowerCase();
-				if (!target) {
-					ctx.ui.notify(`Usage: /mimic use <${[...Object.keys(cfg.profiles), "off"].join("|")}>`, "error");
-					return;
-				}
-				if (target !== "off" && !cfg.profiles[target]) {
-					ctx.ui.notify(`Unknown profile "${target}". Available: ${Object.keys(cfg.profiles).join(", ")}, off`, "error");
-					return;
-				}
-				cfg = saveConfig({ active: target, enabled: target === "off" ? cfg.enabled : true });
-				// Clear any flag override so the config choice takes effect this session.
-				flagOverride = undefined;
-				maybeRegisterWrappers(ctx);
-				updateFooter(ctx);
-				const p = cfg.profiles[target];
-				ctx.ui.notify(
-					target === "off"
-						? "client-mimic: no profile active (off)"
-						: `client-mimic now mimicking: ${target} (${p.label} v${p.version})`,
-					"info",
-				);
+			if (defaults && ["ids", "reset-ids", "reset-config"].includes(sub)) {
+				ctx.ui.notify("Identity/reset-config commands are session-only. /mimic defaults reset resets just the global template.", "error");
 				return;
 			}
-
-			if (sub === "list") {
-				ctx.ui.notify(formatStatus(cfg), "info");
-				return;
-			}
-
-			if (sub === "update") {
-				ctx.ui.notify("client-mimic: querying npm registry…", "info");
-				const results = await updateVersions(restJoined || undefined, ctx.signal);
-				refresh();
-				maybeRegisterWrappers(ctx);
-				updateFooter(ctx);
-				ctx.ui.notify(`client-mimic update results:\n${formatUpdateResults(results)}`, "info");
-				return;
-			}
-
-			if (sub === "prompt") {
-				const tokens = rest.map((t) => t.toLowerCase()).filter(Boolean);
-
-				// No args: show current system-prompt configuration.
-				if (tokens.length === 0) {
-					const profile = effectiveProfile();
-					const spec = effectiveSpec(cfg, profile);
-					const lines = [
-						`global systemPrompt: ${describeSpec(cfg.systemPrompt)}`,
-						`active profile: ${effectiveActive()}`,
-					];
-					if (profile) lines.push(`profile systemPrompt: ${describeSpec(profile.systemPrompt)}`);
-					lines.push(`effective (this session): ${describeSpec(spec)}`);
-					for (const [key, p] of Object.entries(cfg.profiles)) {
-						lines.push(`  ${key}: ${describeSpec(p.systemPrompt)}`);
+			if (mutation) commandBusy = true;
+			try {
+				if (!defaults && key && sessionIsIdle()) refresh();
+				let selected = defaults ? loadConfig() : cfg;
+				const canApplyToRuntime = () => !defaults && key === sessionKey && sessionIsIdle();
+				const save = (patch: Partial<MimicConfig> | ((latest: MimicConfig) => Partial<MimicConfig>)) => {
+					selected = defaults ? saveConfig(patch) : saveSessionConfig(key, patch);
+					if (canApplyToRuntime()) {
+						cfg = selected;
+						configReady = true;
 					}
-					lines.push(
-						"",
-						"Global:      /mimic prompt <off|neutral>",
-						"Per-profile: /mimic prompt <profile> <inherit|off|neutral|file> [path]",
-					);
-					ctx.ui.notify(lines.join("\n"), "info");
+				};
+				const updated = () => {
+					if (!canApplyToRuntime()) return;
+					syncProviderWrappers(ctx);
+					updateFooter(ctx);
+				};
+				const report = () => {
+					const override = defaults ? undefined : launchProfile;
+					const view = override === undefined ? selected : { ...selected, active: override };
+					return [
+						`scope: ${scope}`,
+						...(!defaults ? [`pi_session: ${key || "(not started)"}`, `defaults active: ${loadConfig().active}`] : []),
+						formatStatus(view, !defaults && key ? sessionConfigPath(key) : undefined),
+						...(override === undefined ? [] : [`launch override: --mimic ${override} (saved active: ${selected.active})`]),
+					].join("\n");
+				};
+				if (!sub || sub === "status" || sub === "list" || sub === "show") {
+					if (sub === "show" && restJoined) showProfile(ctx, restJoined, selected);
+					else ctx.ui.notify(report(), "info");
 					return;
 				}
-
-				// `/mimic prompt <profile> <mode> [path]` — per-profile control.
-				if (cfg.profiles[tokens[0]]) {
-					const key = tokens[0];
-					const mode = tokens[1];
-					if (!mode || !["inherit", "off", "neutral", "file"].includes(mode)) {
-						ctx.ui.notify(
-							`Usage: /mimic prompt ${key} <inherit|off|neutral|file> [path]`,
-							"error",
-						);
+				if (sub === "ids") { ctx.ui.notify(identitySummary(), "info"); return; }
+				if (sub === "reset-config" || (defaults && sub === "reset")) {
+					if (restJoined) { ctx.ui.notify(`Usage: /mimic ${defaults ? "defaults reset" : "reset-config"}`, "error"); return; }
+					if (defaults) save(DEFAULT_CONFIG);
+					else {
+						cfg = selected = replaceSessionConfig(key, loadConfig());
+						configReady = true;
+						launchProfile = undefined;
+					}
+					updated();
+					ctx.ui.notify(`client-mimic: ${scope} config reset; identities unchanged. active=${selected.active}`, "info");
+					return;
+				}
+				if (sub === "reset-ids") {
+					if (restJoined) { ctx.ui.notify("Usage: /mimic reset-ids (current conversation only)", "error"); return; }
+					const next = rotateIdentityState(identity);
+					const staged: CodexIdentityStore = { byPiSession: {} };
+					persistIdentityState(staged, next);
+					try {
+						// Acquire the session config lock before replacing the IDs, so a
+						// lock timeout cannot leave an otherwise avoidable partial reset.
+						save(() => {
+							saveIdentityStore(staged, undefined, { onlyKey: key, strict: true });
+							identity = next;
+							persistIdentityState(identityStore, next);
+							return DEFAULT_CONFIG;
+						});
+					} catch (err) {
+						const stage = identity === next ? "identities reset, but session configuration reset failed" : "IDs unchanged; could not save reset";
+						ctx.ui.notify(`client-mimic: ${stage}: ${err instanceof Error ? err.message : String(err)}`, "error");
 						return;
 					}
-					let nextSpec: SystemPromptSpec;
-					if (mode === "file") {
-						// Default to the tracked seed file for this profile when no path is given.
-						const path = rest.slice(2).join(" ").trim() || `extensions/client-mimic/prompts/${key}.md`;
-						const prev = cfg.profiles[key].systemPrompt;
-						const apply = prev.mode === "file" && prev.apply ? prev.apply : "replace";
-						nextSpec = { mode: "file", file: path, apply };
-					} else {
-						nextSpec = { mode: mode as SystemPromptSpec["mode"] };
+					launchProfile = undefined;
+					updated();
+					const resetIds = identitySummary(next);
+					const results = await updateVersions(selected, "all", ctx.signal);
+					if (results.some((r) => r.changed)) save((latest) => applyVersionUpdates(latest, results));
+					updated();
+					ctx.ui.notify([
+						"client-mimic: full reset completed for the current conversation only.",
+						"Session config restored to built-ins (active=off); select a profile with /mimic use <profile>.",
+						"Latest npm-backed client versions:", formatUpdateResults(results),
+						"Antigravity CLI/build and bundled Stainless SDK tokens retain pinned defaults, not npm updates.",
+						"Global defaults, other sessions' configurations/identities, and Pi chat history are unchanged.",
+						resetIds,
+					].join("\n"), results.some((r) => r.error) ? "warning" : "info");
+					return;
+				}
+				if (["on", "off", "enable", "disable"].includes(sub)) {
+					if (restJoined) { ctx.ui.notify(`Usage: /mimic ${defaults ? "defaults " : ""}${sub}`, "error"); return; }
+					save({ enabled: sub === "on" || sub === "enable" });
+					updated();
+					const active = defaults ? selected.active : effectiveActive();
+					ctx.ui.notify(`client-mimic ${scope}: enabled=${selected.enabled}, active=${active}`, "info");
+					return;
+				}
+				if (sub === "use" || sub === "profile") {
+					const target = restJoined.toLowerCase();
+					if (!target) { ctx.ui.notify(`Usage: /mimic ${defaults ? "defaults " : ""}use <${[...Object.keys(selected.profiles), "off"].join("|")}>`, "error"); return; }
+					save((latest) => {
+						if (target !== "off" && !Object.hasOwn(latest.profiles, target)) {
+							throw new Error(`Unknown profile "${target}". Available: ${Object.keys(latest.profiles).join(", ")}, off`);
+						}
+						return { active: target, enabled: target === "off" ? latest.enabled : true };
+					});
+					if (!defaults) launchProfile = undefined;
+					updated();
+					const profile = target === "off" ? undefined : selected.profiles[target];
+					ctx.ui.notify(`client-mimic ${scope}: active=${target}${profile ? ` (${profile.label} v${profile.version})` : ""}`, "info");
+					return;
+				}
+				if (sub === "update") {
+					ctx.ui.notify(`client-mimic: querying npm registry for ${scope}…`, "info");
+					const results = await updateVersions(selected, restJoined || undefined, ctx.signal);
+					if (results.some((r) => r.changed)) save((latest) => applyVersionUpdates(latest, results));
+					updated();
+					ctx.ui.notify(`client-mimic ${scope} update results:\n${formatUpdateResults(results)}`, results.some((r) => r.error) ? "warning" : "info"); return;
+				}
+				if (sub === "prompt") {
+					const tokens = rest.map((t) => t.toLowerCase());
+					if (!restJoined) {
+						ctx.ui.notify(`${report()}\nPrompt settings belong to ${scope}. Use /mimic ${defaults ? "defaults " : ""}prompt <off|neutral|profile ...>.`, "info"); return;
 					}
-					const nextProfiles = {
-						...cfg.profiles,
-						[key]: { ...cfg.profiles[key], systemPrompt: nextSpec },
-					};
-					cfg = saveConfig({ profiles: nextProfiles });
-					ctx.ui.notify(`client-mimic: ${key} systemPrompt = ${describeSpec(cfg.profiles[key].systemPrompt)}`, "info");
-					return;
+					if (selected.profiles[tokens[0]]) {
+						const profileKey = tokens[0]; const mode = tokens[1];
+						if (!["inherit", "off", "neutral", "file"].includes(mode)) { ctx.ui.notify(`Usage: /mimic ${defaults ? "defaults " : ""}prompt ${profileKey} <inherit|off|neutral|file> [path]`, "error"); return; }
+						if (mode !== "file" && tokens.length > 2) { ctx.ui.notify("Only file prompt mode accepts a path.", "error"); return; }
+						save((latest) => {
+							const prev = latest.profiles[profileKey];
+							if (!prev) throw new Error(`Profile "${profileKey}" no longer exists.`);
+							const spec: SystemPromptSpec = mode === "file"
+								? { mode: "file", file: rest.slice(2).join(" ").trim() || `extensions/client-mimic/prompts/${profileKey}.md`, apply: prev.systemPrompt.mode === "file" ? prev.systemPrompt.apply ?? "replace" : "replace" }
+								: { mode: mode as SystemPromptSpec["mode"] };
+							return { profiles: { ...latest.profiles, [profileKey]: { ...prev, systemPrompt: spec } } };
+						});
+						updated(); ctx.ui.notify(`client-mimic ${scope}: ${profileKey} prompt=${describeSpec(selected.profiles[profileKey].systemPrompt)}`, "info"); return;
+					}
+					if (!["off", "neutral"].includes(tokens[0]) || tokens.length !== 1) { ctx.ui.notify("Usage: /mimic prompt <off|neutral> or /mimic prompt <profile> <mode> [path]", "error"); return; }
+					save({ systemPrompt: { mode: tokens[0] as "off" | "neutral" } }); updated();
+					ctx.ui.notify(`client-mimic ${scope}: fallback prompt=${tokens[0]}`, "info"); return;
 				}
-
-				// `/mimic prompt <mode>` — global default (inherit not allowed here).
-				const target = tokens[0];
-				if (target !== "off" && target !== "neutral") {
-					ctx.ui.notify(
-						`Unknown target "${target}". Global: /mimic prompt <off|neutral>. Per-profile: /mimic prompt <${Object.keys(cfg.profiles).join("|")}> <mode> [path]`,
-						"error",
-					);
-					return;
-				}
-				cfg = saveConfig({ systemPrompt: { mode: target } });
-				ctx.ui.notify(`client-mimic global system prompt: ${target}`, "info");
-				return;
+				ctx.ui.notify(`Unknown /mimic subcommand: ${sub}. Try /mimic help`, "error");
+			} catch (err) {
+				ctx.ui.notify(`client-mimic ${scope}: could not complete operation: ${err instanceof Error ? err.message : String(err)}`, "error");
+			} finally {
+				if (mutation) commandBusy = false;
 			}
-
-			if (sub === "help") {
-				ctx.ui.notify(
-					[
-						"/mimic status            show config + active profile",
-						"/mimic on | off          master switch",
-						"/mimic use <profile>     activate codex | codex-lite | claude-code | off",
-						"/mimic ids               show current session/thread/window/device IDs",
-						"/mimic reset-ids         replace all managed IDs for this conversation (keeps history)",
-						"/mimic list              list profiles",
-						"/mimic show [profile]    print resolved headers + body patch",
-						"/mimic prompt                show system-prompt config (all levels)",
-						"/mimic prompt <off|neutral>  set the global default",
-						"/mimic prompt <profile> <inherit|off|neutral|file> [path]  per-profile",
-						"/mimic update [name|all] refresh version(s) from npm registry",
-						"flag: --mimic <profile>  session-only override at launch",
-					].join("\n"),
-					"info",
-				);
-				return;
-			}
-
-			ctx.ui.notify(`Unknown /mimic subcommand: ${sub}. Try /mimic help`, "error");
 		},
 	});
 
-	function identitySummary(): string {
+	function identitySummary(ids = identity): string {
 		return [
-			`pi_session_id (storage key): ${identity.piSessionKey}`,
-			`codex session_id: ${identity.sessionId}`,
-			`thread_id: ${identity.threadId}`,
-			`parent_thread_id: ${identity.parentThreadId ?? "(none)"}`,
-			`window_id: ${identity.windowId}`,
-			`first_window_id: ${identity.firstWindowId}`,
-			`previous_window_id: ${identity.previousWindowId ?? "(none)"}`,
-			`window_number: ${identity.windowNumber}`,
-			`turn_id: ${identity.turnId}`,
-			`installation_id: ${identity.installationId}`,
-			`claude session_id: ${identity.claudeSessionId}`,
-			`device_id: ${identity.deviceId}`,
+			`pi_session_id (storage key): ${ids.piSessionKey}`,
+			`codex session_id: ${ids.sessionId}`,
+			`thread_id: ${ids.threadId}`,
+			`parent_thread_id: ${ids.parentThreadId ?? "(none)"}`,
+			`window_id: ${ids.windowId}`,
+			`first_window_id: ${ids.firstWindowId}`,
+			`previous_window_id: ${ids.previousWindowId ?? "(none)"}`,
+			`window_number: ${ids.windowNumber}`,
+			`turn_id: ${ids.turnId}`,
+			`installation_id: ${ids.installationId}`,
+			`claude session_id: ${ids.claudeSessionId}`,
+			`device_id: ${ids.deviceId}`,
 		].join("\n");
 	}
 
-	function showProfile(ctx: ExtensionContext, key: string) {
-		const profile = cfg.profiles[key.toLowerCase()];
+	function showProfile(ctx: ExtensionContext, key: string, config = cfg) {
+		const profile = config.profiles[key.toLowerCase()];
 		if (!profile) {
-			ctx.ui.notify(`Unknown profile "${key}". Available: ${Object.keys(cfg.profiles).join(", ")}`, "error");
+			ctx.ui.notify(`Unknown profile "${key}". Available: ${Object.keys(config.profiles).join(", ")}`, "error");
 			return;
 		}
 		const tctx = templateCtx(profile);

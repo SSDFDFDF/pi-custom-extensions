@@ -1,0 +1,25 @@
+{
+  "name": "stream-tail-guard",
+  "version": "0.2.0",
+  "description": "Session-scoped SSE protection that closes complete protocol terminals while preserving provider validation and request cancellation.",
+  "type": "module",
+  "private": true,
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "stream",
+    "sse",
+    "gateway",
+    "retry"
+  ],
+  "license": "MIT",
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "check": "node --experimental-strip-types --check index.ts && node --experimental-strip-types --check config.ts && node --experimental-strip-types --check fetch-guard.ts && node --experimental-strip-types --check sse.ts && node --experimental-strip-types --check ../shared/request-runtime.ts && node --experimental-strip-types --check ../shared/request-control.ts"
+  },
+  "pi": {
+    "extensions": [
+      "./index.ts"
+    ]
+  }
+}

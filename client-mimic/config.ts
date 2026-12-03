@@ -1,8 +1,9 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import os from "node:os";
 import { dirname, join } from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
+import { atomicWriteFile, withFileLock } from "./fs-util.ts";
 
 /**
  * One named client fingerprint. Everything here is HTTP-header / request-body
@@ -20,6 +21,7 @@ export interface MimicProfile {
 	 * {window_number}, {turn_id}, {installation_id}, {parent_thread_id},
 	 * {uuid}, {uuid_v7}, {os}, {arch}, {node_version}, {platform}, {os_type},
 	 * {os_version}, {uname_arch}, {terminal}, {stainless_os}, {stainless_arch},
+	 * {antigravity_os_type}, {antigravity_arch},
 	 * plus any key defined in `templateVars`.
 	 * A value of null deletes the header instead of setting it.
 	 */
@@ -95,7 +97,7 @@ export interface MimicProfile {
 /**
  * How the active profile transforms pi's system prompt.
  *
- * - mode "inherit": defer to the global MimicConfig.systemPrompt setting.
+ * - mode "inherit": use this configuration's fallback system prompt.
  * - mode "off": leave pi's built-in system prompt untouched.
  * - mode "neutral": apply the neutral "kun / π" identity rewrite (the behavior
  *   of the standalone neutral-system-prompt extension), keeping pi's generated
@@ -191,6 +193,24 @@ function unameArch(): string {
 	}
 }
 
+function antigravityOsType(): string {
+	switch (process.platform) {
+		case "linux": return "linux";
+		case "darwin": return "macos";
+		case "win32": return "windows";
+		default: return "unknown";
+	}
+}
+
+function antigravityArch(): string {
+	switch (process.arch) {
+		case "x64": return "amd64";
+		case "arm64": return "arm64";
+		case "ia32": return "386";
+		default: return process.arch;
+	}
+}
+
 /**
  * Terminal identifier token used by Codex's User-Agent, mirroring codex's
  * terminal-detection `user_agent_token()`: `TERM_PROGRAM/TERM_PROGRAM_VERSION`
@@ -216,13 +236,13 @@ export const DEFAULT_PROFILES: Record<string, MimicProfile> = {
 		label: "OpenAI Codex CLI (codex_cli_rs)",
 		// Realistic pinned default so requests are plausible before the first
 		// `/mimic update`. Refresh with `/mimic update codex`.
-		version: "0.144.4",
+		version: "0.173.0",
 		npmPackage: "@openai/codex",
 		headers: {
 			originator: "codex_cli_rs",
 			// Real Codex User-Agent is
 			//   codex_cli_rs/{version} ({OS Type} {OS Version}; {uname arch}) {terminal}
-			// e.g. "codex_cli_rs/0.144.4 (Linux 6.8.0; x86_64) unknown". The bare
+			// e.g. "codex_cli_rs/0.173.0 (Linux 6.8.0; x86_64) unknown". The bare
 			// "codex_cli_rs/{version}" form used before is easy to fingerprint as
 			// non-CLI; the full form matches the client's default_client.rs.
 			"User-Agent": "codex_cli_rs/{version} ({os_type} {os_version}; {uname_arch}) {terminal}",
@@ -258,7 +278,7 @@ export const DEFAULT_PROFILES: Record<string, MimicProfile> = {
 	},
 	"codex-lite": {
 		label: "OpenAI Codex CLI (Responses Lite)",
-		version: "0.145.0",
+		version: "0.173.0",
 		npmPackage: "@openai/codex",
 		headers: {
 			originator: "codex_cli_rs",
@@ -283,8 +303,8 @@ export const DEFAULT_PROFILES: Record<string, MimicProfile> = {
 	},
 	"claude-code": {
 		label: "Anthropic Claude Code (claude-cli)",
-		// Pin to a version observed on the wire. Refresh with `/mimic update`.
-		version: "2.1.198",
+		// CLI version from the npm release. Refresh with `/mimic update`.
+		version: "2.1.335",
 		npmPackage: "@anthropic-ai/claude-code",
 		headers: {
 			// Real Claude Code User-Agent is "claude-cli/{version} (external, cli)",
@@ -296,10 +316,8 @@ export const DEFAULT_PROFILES: Record<string, MimicProfile> = {
 			// API version + the direct-browser-access flag the real CLI sends.
 			"anthropic-version": "2023-06-01",
 			"anthropic-dangerous-direct-browser-access": "true",
-			// Claude Code identity betas (from local 2.1.198 telemetry). Core set
-			// always present; pi may add more (thinking/tool). Merged at request
-			// time — not replaced. Optional flags (context-1m, advisor, …) can be
-			// appended in the live config if a gateway requires them.
+			// Core identity beta set from the existing local telemetry capture;
+			// it is not asserted to be the current full upstream beta matrix.
 			"anthropic-beta":
 				"claude-code-20250219,interleaved-thinking-2025-05-14,redact-thinking-2026-02-12,thinking-token-count-2026-05-13,context-management-2025-06-27,prompt-caching-scope-2026-01-05,mid-conversation-system-2026-04-07,effort-2025-11-24",
 			// Stainless SDK metadata (the underlying @anthropic-ai/sdk).
@@ -320,10 +338,31 @@ export const DEFAULT_PROFILES: Record<string, MimicProfile> = {
 		prependBillingSystem: true,
 		ensureCodexIdentity: false,
 		codexResponsesLite: false,
-		// Version of the bundled @anthropic-ai/sdk that recent Claude Code
-		// builds ship (captured from 2.1.198 on the wire: 0.94.0). Not the
-		// same as the CLI version; refresh by hand if your gateway checks it.
-		templateVars: { stainless_version: "0.94.0" },
+		// X-Stainless-Package-Version from the Linux x64 Claude Code 2.1.335 bundle.
+		templateVars: { stainless_version: "0.128.0" },
+		systemPrompt: { mode: "inherit" },
+	},
+	antigravity: {
+		label: "Antigravity CLI-shaped headers",
+		// Version from the official Linux x64 release manifest.
+		version: "1.5.23",
+		npmPackage: "",
+		headers: {
+			"User-Agent":
+				"antigravity/cli/{version} (aidev_client; os_type={antigravity_os_type}; arch={antigravity_arch}; cl={antigravity_cl}; auth_method={antigravity_auth_method})",
+		},
+		stripHeaders: [],
+		bodyPatch: {},
+		ensureMetadataUserId: false,
+		prependBillingSystem: false,
+		ensureCodexIdentity: false,
+		codexResponsesLite: false,
+		templateVars: {
+			// Embedded build stamp used by the UA formatter in the Linux x64 CLI.
+			antigravity_cl: "1035033525",
+			// This template selects the consumer auth-method label.
+			antigravity_auth_method: "consumer",
+		},
 		systemPrompt: { mode: "inherit" },
 	},
 };
@@ -368,12 +407,15 @@ export function loadConfig(): MimicConfig {
 	}
 }
 
-export function saveConfig(patch: Partial<MimicConfig>): MimicConfig {
-	const next = normalizeConfig({ ...loadConfig(), ...patch });
+/** Persist the global default template, never a conversation's settings. */
+export function saveConfig(patch: Partial<MimicConfig> | ((latest: MimicConfig) => Partial<MimicConfig>)): MimicConfig {
 	const path = defaultConfigPath();
-	mkdirSync(dirname(path), { recursive: true });
-	writeFileSync(path, `${JSON.stringify(next, null, 2)}\n`);
-	return next;
+	return withFileLock(path, () => {
+		const latest = loadConfig();
+		const next = normalizeConfig({ ...latest, ...(typeof patch === "function" ? patch(latest) : patch) });
+		atomicWriteFile(path, `${JSON.stringify(next, null, 2)}\n`);
+		return next;
+	}, { strict: true });
 }
 
 /** Coerce arbitrary input into a valid SystemPromptSpec. */
@@ -527,6 +569,10 @@ export function resolveTemplate(value: string, ctx: TemplateContext): string {
 				return STAINLESS_ARCH_MAP[process.arch] ?? `other:${process.arch}`;
 			case "os_type":
 				return OS_TYPE_MAP[process.platform] ?? "Unknown";
+			case "antigravity_os_type":
+				return antigravityOsType();
+			case "antigravity_arch":
+				return antigravityArch();
 			case "os_version":
 				return os.release() || "unknown";
 			case "uname_arch":
@@ -593,11 +639,11 @@ export function effectiveSystemPrompt(cfg: MimicConfig): SystemPromptSpec {
 	return cfg.systemPrompt.mode === "inherit" ? { mode: "off" } : cfg.systemPrompt;
 }
 
-export function formatStatus(cfg: MimicConfig): string {
+export function formatStatus(cfg: MimicConfig, configPath = defaultConfigPath()): string {
 	const lines: string[] = [
 		`enabled: ${cfg.enabled}`,
 		`active: ${cfg.active}`,
-		`config: ${defaultConfigPath()}`,
+		`config: ${configPath}`,
 		`system prompt: global=${describeSystemPrompt(cfg.systemPrompt)} | effective=${describeSystemPrompt(effectiveSystemPrompt(cfg))}`,
 		`wrapProviders: ${cfg.wrapProviders.length ? cfg.wrapProviders.join(", ") : "(none)"}`,
 		"profiles:",

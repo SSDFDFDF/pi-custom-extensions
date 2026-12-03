@@ -1,9 +1,9 @@
 # client-mimic
 
 Make pi's outgoing provider requests look like another client — **OpenAI Codex
-CLI** (`codex_cli_rs`) or **Anthropic Claude Code** (`claude-cli` / `tengu`) — so
-pi can talk to a self-hosted gateway/relay that gates on a specific client
-fingerprint.
+CLI** (`codex_cli_rs`), **Anthropic Claude Code** (`claude-cli` / `tengu`), or
+an **Antigravity CLI-shaped profile** — so pi can talk to a self-hosted
+gateway/relay that gates on a client fingerprint.
 
 ## What it does (and does not do)
 
@@ -24,7 +24,8 @@ contains the extension implementation.
 
 ```
 index.ts                 # pi hooks + /mimic commands only
-config.ts                # profiles, config load/save, resolveTemplate
+config.ts                # profiles, global template load/save, resolveTemplate
+session-config.ts        # full per-Pi-conversation config snapshots + locked saves
 codex-identity.ts         # Codex session/thread/window/turn + store + body inject
 claude-identity.ts        # Claude session v4 + device_id
 claude-body.ts            # Claude metadata.user_id + billing system + beta merge
@@ -35,7 +36,7 @@ rewrite-service.test.mjs  # shared rewrite-service contract tests
 headers.ts               # shared hook/wrapper header rewrite
 provider-wrap.ts         # live per-request Claude wrapper options
 system-prompt.ts         # neutral / file prompt modes
-update.ts                # /mimic update via npm registry
+update.ts                # npm version refresh for an explicit session/defaults scope
 prompts/
   codex.md
   claude-code.md
@@ -46,43 +47,118 @@ prompts/
 | `codex-identity.ts` | UUIDv7, tree resolve, window chain, locked store I/O, `ensureCodexIdentity` |
 | `claude-identity.ts` / `claude-body.ts` | Claude session/device + body helpers |
 | `fs-util.ts` | Atomic write + cross-process lock (`.lock` via `O_EXCL`) |
-| `config.ts` | Profile schema, defaults, placeholder resolution |
+| `config.ts` | Profile schema, global default template, placeholder resolution |
+| `session-config.ts` | Schema-v1 full config snapshots, one-time seeding, strict per-session locked I/O |
 | `index.ts` | Wire `pi.on(...)` and commands only |
 
-Identity stores use **atomic write** and **exclusive lockfiles** (with merge-on-write
-for the Codex identity map) so parallel pi/subagent processes are less likely to
-clobber mappings.
-
-Codex and Claude runtime states are stored in a single unified `CodexIdentityState`
-object per conversation (session/thread/window/turn/installation/deviceId/claudeSessionId).
-Mapping is persisted under:
+### Configuration and identity storage
 
 | path | purpose |
 |------|---------|
-| `~/.pi/agent/client-mimic.sessions.json` | pi session id → unified conversation identities (Codex + Claude) |
+| `~/.pi/agent/client-mimic.config.json` | Global **template** for sessions without a snapshot; not the live config of existing sessions |
+| `~/.pi/agent/client-mimic/session-configs/<sha256-of-Pi-session-ID>.json` | Full schema-v1 configuration snapshot for one Pi conversation; **unbounded, no automatic eviction** |
+| `~/.pi/agent/client-mimic.sessions.json` | Pi session ID → unified conversation identities (Codex + Claude); bounded to the **200 most recently updated conversations** |
 
+Each config snapshot contains `schemaVersion: 1`, `piSessionId`, `revision`, and
+`config` (the entire `MimicConfig`, not a diff against the template). The filename
+is the lowercase hex SHA-256 of the Pi session ID, not a raw ID or transcript
+path. Config snapshots are independent of the bounded identity map: evicting an
+identity record does **not** evict or reseed its configuration.
+
+Config saves hold a strict **per-session exclusive lock** through reading the
+latest snapshot, applying the change, and an **atomic temp-file + rename** write.
+The global template has its own locked atomic saves. Identity writes use a
+separate lock and merge only the current conversation record, so parallel
+processes do not overwrite other conversations' mappings.
+
+Codex and Claude runtime identities share one `CodexIdentityState` per
+conversation (session/thread/window/turn/installation/deviceId/claudeSessionId).
 Old files (`client-mimic.identity.json`, `client-mimic.device_id`,
 `client-mimic.claude-sessions.json`, `client-mimic.installation_id`) are no
-longer used, read, or migrated. Identity store writes use temp file + `rename`
-(atomic on the same filesystem).
+longer used, read, or migrated.
 
 ### Dev commands
 
 ```bash
 cd ~/.pi/agent/extensions/client-mimic
-npm test    # all unit and hook integration tests (Node with TS stripping support)
-npm run check
+npm test               # *.test.ts unit + hook integration tests; Node with TS stripping
+npm run check          # syntax checks; also requires TS stripping support
+npm run test:service   # rewrite-service contract tests via jiti
 ```
+
+For Node without `--experimental-strip-types`, use a resolvable installation of
+`jiti` with its register loader instead (no package/config changes required):
+
+```bash
+node --import jiti/register --test *.test.ts
+npm run test:service
+```
+
+## Session isolation
+
+Ordinary `/mimic use`, `on`/`off`, `prompt`, and `update` commands save only the
+**current Pi conversation's snapshot**. Isolation covers **all config fields**:
+`enabled`, `active`, every profile (including custom profiles), versions,
+headers, `stripHeaders`, body patches/flags, `templateVars`, fallback and
+per-profile prompts, and `wrapProviders`. They never rewrite the global template
+or another conversation's config. The two reset commands have different meanings
+(see below).
+
+| lifecycle | configuration behavior |
+|-----------|------------------------|
+| First start of a conversation without a snapshot | Seed once from the current global template (built-ins if no template is available) |
+| Reload, resume, or process startup with an existing snapshot | Restore the saved full snapshot; do not reapply current global defaults |
+| Explicit `--mimic <profile>` at process startup | Temporarily select the startup conversation's profile in memory |
+| `/reload`, `/new`, fork, or an in-process resume | Apply the session's saved or newly seeded selection |
+| Fork into a new Pi conversation | Copy the parent's current snapshot **once** when available, otherwise seed from defaults; parent and child then evolve independently |
+| Ordinary `/new` | Seed from current global defaults, not the previous conversation or its launch selection |
+
+Only `/mimic defaults ...` explicitly edits globals, and those edits affect
+**future, not already-snapshotted sessions**. An existing session adopts the
+current template only when you request `/mimic reset-config`.
+
+### Example: A uses Codex, B uses Claude
+
+In two separate Pi conversations:
+
+```text
+# Conversation A
+/mimic use codex
+
+# Conversation B
+/mimic use claude-code
+/mimic prompt claude-code neutral
+/mimic update claude-code
+```
+
+A remains Codex with A's own prompts and versions; B's changes do not touch A
+or the global template. Reloading, resuming, or restarting either conversation
+restores its own snapshot (unless a new explicit startup flag selects otherwise).
+`/mimic reset-ids` in A resets only A; B remains unchanged. Setting
+`/mimic defaults use claude-code` changes what a later `/new` seeds, not A or B.
+
+The scope is the **whole Pi conversation**, not an OS terminal/tab, process,
+or an individual branch within that conversation. Branch navigation in the same
+Pi session shares the snapshot; `/fork` creates a different Pi session with an
+independent copy. Opening the same Pi session ID in another process addresses
+the same saved snapshot, not a separate terminal-local config.
 
 ## Profiles
 
-Three built-in profiles (default `active` may be set in your live config):
+Four built-in profiles (future-session `active` is selected in the global template):
 
 | key           | client                          | notable behavior |
 |---------------|---------------------------------|------------------|
 | `codex`       | OpenAI Codex CLI (`codex_cli_rs`) | Full identity stack (below) + UA / originator / version / OpenAI-Beta |
 | `codex-lite`  | Codex Responses Lite            | Codex identities + Lite request-body conversion |
 | `claude-code` | Anthropic Claude Code           | CLI-shaped headers + Stainless set + body `metadata.user_id` + billing system blocks |
+| `antigravity` | Antigravity CLI-shaped headers  | User-Agent and platform tokens only; no OAuth, Cloud Code Assist protocol or transport emulation |
+
+The Antigravity profile replaces only the User-Agent. The template follows the
+Linux x64 Antigravity CLI `1.5.23` release metadata and its UA formatter's
+embedded changelist `1035033525`, with `consumer` as the configured auth-method
+label. The template is for gateway compatibility testing. OAuth, Cloud Code
+Assist, and model routing belong to the underlying provider.
 
 ### Codex identity model (aligned with openai/codex)
 
@@ -91,20 +167,20 @@ Modeled on codex-rs `AgentControl` + `AutoCompactWindowIds` + Responses client h
 | id | meaning | stability |
 |----|---------|-----------|
 | `session_id` | Agent tree / cache key | Shared by root + child threads; used as `prompt_cache_key` |
-| `thread_id` | One conversation/agent | Root: equals `session_id`. Child (fork/parentSession): **new** id |
+| `thread_id` | One conversation/agent | Root: equals `session_id`. Child (fork/parentSession): **fresh UUIDv7**, separate from Pi's ID |
 | `parent_thread_id` | Parent agent thread | Set only on children → header `x-codex-parent-thread-id` |
 | `window_id` | Context window segment | Advances on pi `session_compact` |
 | `first_window_id` / `previous_window_id` / `window_number` | Window chain | First fixed for thread life; previous set after compact |
 | `turn_id` | One outbound LLM request | New UUIDv7 per provider call |
-| `installation_id` | This machine | Stable; prefers real Codex file |
+| `installation_id` | Managed client installation token | Conversation-local UUID, retained with its identity record; fresh on reset |
 
 **Tree rules**
 
 | event | session_id | thread_id | window |
 |-------|------------|-----------|--------|
-| `session_start` root (startup/new) | = this pi session (UUIDv7) | = session_id | fresh chain `#0` |
-| fork / parentSession child | **inherit parent** | **new** (this pi session) | fresh chain for child |
-| resume / reload | restore from store | restore | **reuse** last chain (no new window) |
+| First start of a root (startup/new) | fresh managed UUIDv7, separate from Pi's ID | = session_id | fresh chain `#0` |
+| First start of a fork / parentSession child | **inherit parent** if its identity record exists | **fresh UUIDv7** | fresh chain for child |
+| Resume / reload / restart with a retained record | restore from store | restore | **reuse** last chain (no new window) |
 | `session_compact` | unchanged | unchanged | advance: prev←cur, new cur, number++ |
 | `/mimic reset-ids` | fresh UUIDv7 | = new session_id; detach old parent | fresh chain `#0` |
 
@@ -122,7 +198,7 @@ Headers (defaults):
 
 Body when `ensureCodexIdentity: true`:
 
-- `prompt_cache_key` = `session_id` (if missing)
+- `prompt_cache_key` = managed `session_id` (overrides existing values)
 - `metadata`: `session_id`, `thread_id`, `x-codex-installation-id`, `x-codex-window-id`,
   `first_window_id`, `previous_window_id` (if any), `window_number`, `turn_id`,
   optional `x-codex-parent-thread-id`
@@ -143,9 +219,11 @@ Do **not** force `stream` / `store` via `bodyPatch` — mismatches break pi resp
 
 ### Claude Code identity model
 
-Aligned with local Claude Code **2.1.198** (telemetry + restored source maps).
-Unlike Codex, Claude uses **one session_id (UUIDv4)** per conversation — no
-thread/window chain.
+Aligned with the locally captured Claude Code **2.1.198** beta/body profile;
+the built-in `User-Agent` version tracks the npm-published CLI and currently
+defaults to **2.1.335**. The beta set below is retained from that older capture
+and has not been verified against the current CLI build. Unlike Codex, Claude uses
+**one session_id (UUIDv4)** per conversation — no thread/window chain.
 
 | id | shape | notes |
 |----|-------|-------|
@@ -161,13 +239,14 @@ thread/window chain.
 `mid-conversation-system-2026-04-07`, `effort-2025-11-24`.
 
 Optional flags seen on the wire (`context-1m-…`, `advisor-tool-…`,
-`advanced-tool-use-…`) can be appended in live config if a gateway requires them.
+`advanced-tool-use-…`) can be appended in the intended session snapshot, or in
+the global template for future sessions, if a gateway requires them.
 
 Body helpers:
 
 | flag | effect |
 |------|--------|
-| `ensureMetadataUserId` | Inject Claude Code `metadata.user_id` JSON string when missing |
+| `ensureMetadataUserId` | Set Claude Code `metadata.user_id` JSON string using the current managed session/device IDs |
 | `prependBillingSystem` | Prepend billing-header + Agent SDK identity system blocks when missing |
 
 See [Claude Code gateways](#claude-code-gateways-triage--upgrade-playbook) for triage.
@@ -179,15 +258,15 @@ Header values support placeholders resolved at request time:
 | placeholder | value |
 |-------------|-------|
 | `{version}` | profile `version` (client version) |
-| `{session_id}` | Codex session id (tree root id; shared by children) |
-| `{thread_id}` | thread id (root: = session_id; child: this pi session) |
+| `{session_id}` | Codex tree root ID (shared by children), or Claude UUIDv4 for a Claude-shaped profile |
+| `{thread_id}` | managed Codex thread ID (root: = session_id; child: fresh UUIDv7) |
 | `{parent_thread_id}` | parent thread; empty on root (header omitted) |
 | `{window_id}` | current context-window id (advances on compact) |
 | `{first_window_id}` | first window in this thread's chain |
 | `{previous_window_id}` | previous window after compact; empty before first compact |
 | `{window_number}` | monotonic window index (0-based) |
 | `{turn_id}` | per outbound request UUIDv7 |
-| `{installation_id}` | machine-stable installation id |
+| `{installation_id}` | conversation-local managed installation token |
 | `{uuid}` | fresh random UUID per request |
 | `{uuid_v7}` | fresh UUIDv7 per request |
 | `{os}` / `{stainless_os}` | Stainless OS token: `Linux`, `MacOS`, `Windows` |
@@ -198,7 +277,14 @@ Header values support placeholders resolved at request time:
 | `{terminal}` | `TERM_PROGRAM`/`TERM`, else `unknown` |
 | `{node_version}` | `process.version` |
 | `{platform}` | raw `process.platform` |
-| any key in `templateVars` | profile constant (overrides built-ins) |
+| `{antigravity_os_type}` | `linux`, `macos`, `windows`, or `unknown` |
+| `{antigravity_arch}` | `amd64`, `arm64`, `386`, otherwise raw Node architecture |
+| other keys in `templateVars` | profile constants (override non-reserved built-ins) |
+
+Managed identity placeholders are reserved: identity `templateVars` cannot
+replace session/thread/window/turn/installation IDs or `{uuid}` / `{uuid_v7}`.
+Managed identity headers/body fields also take precedence over hard-coded values,
+not just after `reset-ids`; explicit `null` header deletions still apply.
 
 A header value of `null` deletes the header. Empty resolved values also delete
 (e.g. parent on root). `stripHeaders` removes pi headers case-insensitively
@@ -206,38 +292,82 @@ before profile headers apply; profile spelling wins on case collisions.
 
 ## Commands
 
-```
-/mimic                    show status + active profile
-/mimic on | off           master switch
-/mimic use <profile>      activate codex | codex-lite | claude-code | off
-/mimic ids               show current managed identities (including both client families)
-/mimic reset-ids         replace all managed identities for the current conversation
-/mimic list               list profiles
-/mimic show [profile]     print resolved headers + ids + body flags + prompt mode
-/mimic prompt                                show system-prompt config (all levels)
-/mimic prompt <off|neutral>                  set the global default
-/mimic prompt <profile> <inherit|off|neutral|file> [path]   set per-profile mode
-/mimic update [name|all]  pull latest version from npm and refresh {version}
+All ordinary commands below address the **current session**:
+
+```text
+/mimic [status]          show session status/path + global default selection
+/mimic on | off          session header/body master switch
+/mimic use <profile>     select codex | codex-lite | claude-code | antigravity | off
+/mimic ids               show current managed identities (both client families)
+/mimic reset-config      copy the current global template into this session; keep IDs
+/mimic reset-ids         reset current IDs + config to built-ins; refresh npm versions
+/mimic list              list session profiles
+/mimic show [profile]    print resolved session headers + IDs + body flags + prompt mode
+/mimic prompt            show session system-prompt config (both levels)
+/mimic prompt <off|neutral>   set this session's fallback prompt
+/mimic prompt <profile> <inherit|off|neutral|file> [path]   set this session's profile prompt
+/mimic update [name|all]  persist npm-backed versions in this session; Antigravity is manual
 /mimic help
 ```
 
-Launch flag (session-only, does not rewrite the config file):
+Explicit global-template commands:
 
+```text
+/mimic defaults [status|use <profile>|on|off|prompt ...|update [name|all]|reset]
 ```
+
+`defaults prompt` uses the same prompt syntax, and `defaults update` the same
+npm targets, but saves only the global template. `defaults reset` restores
+built-in global defaults without changing any existing session's config or IDs.
+Identity commands are session-only; there is no global `reset-ids`.
+
+`--mimic` temporarily selects a profile for the startup conversation:
+
+```bash
 pi --mimic codex
 ```
 
-### 更换当前窗口的身份 / Reset current conversation IDs
+`/mimic status` shows the temporary and saved selections. `/mimic use`,
+`/mimic reset-config`, and `/mimic reset-ids` clear the launch override after
+saving their changes. Reloading or switching sessions also clears it.
+
+Current-session mutations require Pi to be **idle with no queued messages**;
+wait for any ongoing configuration/version update too. Updates are serialized
+within an extension instance, and session saves use strict per-session locks.
+
+### Reset configuration without changing identities
+
+`/mimic reset-config` replaces **all current-session config fields** with a fresh
+copy of the **current global template**, including its active selection, custom
+profiles, versions, prompts, and wrapper settings. It keeps the current outbound
+IDs. This is the explicit way to adopt changed defaults in an existing session;
+`/reload` alone does not do so. The global template and other sessions are unchanged.
+
+### 完整重置当前会话 mimic / Reset current-session identities and configuration
 
 ```text
 /reload                 # 修改插件代码后加载一次
 /mimic ids              # 查看当前身份
-/mimic reset-ids        # 一次更换，下一次请求生效
+/mimic reset-ids        # 仅重置当前会话身份、配置，并刷新 npm-backed 客户端版本
+/mimic use codex        # 重置后 active 为 off；重新选择需要的 profile
 ```
 
-`reset-ids` replaces **client-mimic-managed outbound identities**, not every
-UUID string in the transcript. It works even while mimic is off; enable a
-profile afterward to send the new identities.
+`reset-ids` replaces **client-mimic-managed outbound identities** and the
+**full mimic configuration of the CURRENT Pi conversation only**, using
+**built-in defaults**, not the current global template. Globals and other
+sessions' configs/IDs remain untouched. It does not rewrite UUID strings in the
+transcript. It works even while mimic is off; select a profile afterward to send
+the new identities.
+
+- This session's custom profiles, header/body overrides, template vars, prompt
+  settings, and `wrapProviders` list are discarded. The extension restores
+  provider dispatch for wrappers it owns.
+- `enabled` returns to `true`, `active` returns to `off`, and this session's
+  fallback system-prompt mode returns to `neutral`.
+- npm-backed client versions are refreshed from the registry. Antigravity's
+  CLI/build and the Claude bundled Stainless SDK token return to pinned defaults;
+  they are not refreshed from npm. Registry failures are reported, with pinned
+  defaults retained for the failed profiles.
 
 - Codex: fresh `session_id` / `thread_id` (equal as a new root), `window_id` /
   `first_window_id`, `turn_id`, and a **session-local** `installation_id`.
@@ -248,43 +378,111 @@ profile afterward to send the new identities.
   record and reused on reload/resume/restart while that record is retained
   (the store retains the 200 most recently updated conversations).
 - Headers, `prompt_cache_key`, Codex body identity, and Claude `metadata.user_id`
-  use the reset values. For reset conversations, managed identity values take
-  precedence over existing body fields, identity `templateVars`, and hard-coded
-  managed identity headers. Explicit `null` header deletions still apply.
-- Claude provider wrappers resolve current settings per call, so compaction
-  sees the reset too. `/mimic off` makes registered wrappers pass through.
-- The cross-extension rewrite service (see below) resolves settings per call as
-  well, so out-of-band requests (compaction) always use the live profile.
+  use the reset values. Managed identity values take precedence over existing
+  body fields, identity `templateVars`, and hard-coded managed identity headers,
+  both before and after reset. Explicit `null` header deletions still apply.
+- Claude provider wrappers capture current options once per call. `/mimic off`
+  and a switch to a profile without Claude body helpers restore the provider
+  dispatch for wrappers this extension owns.
+- The cross-extension rewrite service (see below) exposes the same rewrite
+  logic for out-of-band requests such as compaction.
 
-**不会修改：** Pi 内部 session UUID、会话文件名、聊天历史、其他会话记录、
-全局 installation/device 文件、OAuth/API key 或真实 `account_uuid`。
+**不会修改：** 全局 mimic 模板、其他会话的配置/身份、Pi 内部 session UUID、
+会话文件名、聊天历史、全局 installation/device 文件、OAuth/API key 或真实 `account_uuid`。
 Pi's session manager is read-only to extensions; changing its internal UUID
 would require replacing the session rather than just changing client identity.
 The persistence scope is a **Pi conversation**, not an OS terminal/tab. Opening
 the same Pi conversation in another process can restore the same mapping.
-Arbitrary custom headers, historical response/tool IDs, and transport-level IDs
-are outside this command's scope.
+Custom mimic headers are reset with the configuration. Historical response/tool
+IDs and transport-level IDs are outside this command's scope.
 
-Run while idle with no queued messages. A busy session, lock timeout, or write
-failure leaves the current runtime identity unchanged and reports the problem.
-No restart or history clearing is needed after a successful reset. The changed
-cache key may cause a gateway prompt-cache miss on the next request.
+Run while idle with no queued messages. A busy session or a lock timeout leaves
+the reset unapplied. Pi saves the new IDs, then replaces the session
+configuration and refreshes versions. A later write or registry failure is
+reported and can leave a partial reset.
+No restart or history clearing is needed after a successful reset. Re-select a
+profile with `/mimic use <profile>`; its changed cache key may cause a gateway
+prompt-cache miss on the next request.
+
+## Version freshness
+
+Versions checked on 2026-12-03:
+
+| Component | Version | Source and refresh behavior |
+|-----------|---------|-----------------------------|
+| Codex CLI | `0.173.0` | npm latest tag for `@openai/codex`. `/mimic update` refreshes it. |
+| Claude Code CLI | `2.1.335` | npm latest tag for `@anthropic-ai/claude-code`. `/mimic update` refreshes it. |
+| Claude Code bundled Stainless | `0.128.0` | `X-Stainless-Package-Version` in the checksum-verified Linux x64 Claude Code `2.1.335` executable. The header value is pinned. |
+| Standalone Anthropic JS SDK | `1.16.0` | npm latest tag for `@anthropic-ai/sdk`. The Claude Code profile uses the bundled version. |
+| Antigravity CLI | `1.5.23`, `cl=1035033525` | Linux x64 CLI manifest and UA changelist from the checksum-verified executable. Update these together after verifying a release. |
+
+Sources: [Codex npm manifest](https://registry.npmjs.org/@openai/codex/0.173.0),
+[Claude Code Linux x64 npm manifest](https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/2.1.335),
+[Anthropic SDK npm manifest](https://registry.npmjs.org/@anthropic-ai/sdk/1.16.0),
+[Antigravity CLI Linux x64 manifest](https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json).
 
 ## Auto-update from npm
 
-`/mimic update` queries the npm registry `/latest` for each profile's
-`npmPackage` (`@openai/codex`, `@anthropic-ai/claude-code`) and refreshes
-`version` → `{version}` in headers.
+`/mimic update` queries the npm registry `/latest` for npm-backed profiles
+(`@openai/codex`, `@anthropic-ai/claude-code`) and refreshes `version` →
+`{version}` in headers. These version changes are saved in the **current
+session's full snapshot**, survive reload/resume/restart, and leave the global
+template and other sessions untouched. Antigravity's CLI-shaped version/build
+values are updated manually after verification. Existing session snapshots keep
+their saved pins. `/mimic reset-ids` applies current built-in pins and refreshes
+the npm-backed CLI versions.
 
-```
+```text
 /mimic update
 /mimic update codex
+/mimic defaults update all   # global template only, for future sessions
 ```
+
+The updater commits only fetched version fields into the latest locked config,
+preserving unrelated concurrent edits; it skips a profile whose package/version
+changed during the fetch. Registry failures retain that scope's existing version
+(or the pinned built-in version after `reset-ids`) and report an error. A
+`defaults update` does not refresh already-saved session versions.
 
 ## Config
 
-Live file: `~/.pi/agent/client-mimic.config.json` (not git-tracked).  
-Template: `config.example.json` in this directory.
+- Global template: `~/.pi/agent/client-mimic.config.json` (not git-tracked).
+- Live session config: `~/.pi/agent/client-mimic/session-configs/<sha256-of-Pi-session-ID>.json`.
+- Tracked example template: `config.example.json` in this directory.
+
+The session file's `config` contains the same complete schema as the template;
+it is wrapped in the schema-v1 snapshot envelope described under
+[storage](#configuration-and-identity-storage). Header configs can contain
+sensitive values, so they are kept in **external config files, not embedded in
+the Pi transcript**. Treat both templates and snapshots as sensitive (writes
+use mode `0600`); a hashed filename is not encryption. `/mimic show` displays
+resolved headers, so avoid sharing its output if headers contain secrets.
+
+Changing the global template manually affects future seeds only. To apply it to
+an existing session, use `/mimic reset-config` (replaces all config, keeps IDs).
+For manual session-file edits, preserve the envelope and full schema and stop
+all processes owning that Pi conversation before editing; `/reload` then
+restores the saved snapshot rather than copying globals.
+
+### Portability and retention
+
+These paths default to `~/.pi/agent`; config paths follow `PI_CODING_AGENT_DIR`
+when set. Configuration belongs to the **Pi session ID**, not a terminal,
+transcript filename/location, or branch position. To preserve settings on a new
+machine/agent directory, transfer the matching snapshot (or the full
+`client-mimic/session-configs/` directory) alongside the Pi conversation with the
+**same Pi ID**. Transfer `client-mimic.sessions.json` too if you need the retained
+outbound identity mapping. Copying only the transcript does not carry mimic
+config: without a snapshot, the destination seeds from its own global template.
+Copying the global template alone does not replace existing snapshots.
+
+Snapshots have **no count limit or automatic eviction** and are not removed by
+identity-store pruning. Back them up securely and manage their retention yourself.
+A retained config does not guarantee retained IDs: identity mappings are bounded
+to 200 conversations and can be regenerated after eviction. Prompt-file paths
+are saved, not prompt-file contents; transfer referenced files as well and check
+absolute paths on the destination. This extension repo backup alone contains
+neither your local templates/snapshots nor identity map.
 
 ### bodyPatch safety
 
@@ -298,14 +496,22 @@ the built-in `codex-lite` profile).
 
 ## System prompt
 
-Two levels of `SystemPromptSpec`:
+Two levels of `SystemPromptSpec`, both inside the **current session snapshot**:
 
-- **Global** `systemPrompt` — default when profile uses `inherit` (ships `neutral`)
-- **Per-profile** — ships `inherit` unless you set `file` / `off` / `neutral`
+- **Fallback** `systemPrompt` — used when a profile uses `inherit` or no profile
+  is active (ships `neutral`). Schema/status output may call this level
+  "global"; that means config-wide within this session, not the global template.
+- **Per-profile** — ships `inherit` unless you set `file` / `off` / `neutral`.
+
+`/mimic prompt ...` persists session settings; `/mimic defaults prompt ...`
+changes only the template for future sessions. The fallback prompt is independent
+of the header/body master switch: `/mimic off` does not turn it off. Use
+`/mimic prompt off` to leave Pi's built-in prompt unchanged when no overriding
+profile prompt applies.
 
 | mode | effect |
 |------|--------|
-| `inherit` | (profile only) use global |
+| `inherit` | (profile only) use this session's fallback |
 | `off` | leave pi's built-in prompt |
 | `neutral` | "kun / π" rewrite; keep tools/guidelines/skills/context |
 | `file` | load `file` with `apply`: `replace` \| `prepend` \| `append` |
@@ -318,6 +524,7 @@ when referenced as `extensions/client-mimic/prompts/...`).
 /mimic prompt neutral
 /mimic prompt codex file
 /mimic prompt codex inherit
+/mimic defaults prompt neutral   # future sessions only
 ```
 
 ## Caveats
@@ -326,44 +533,54 @@ when referenced as `extensions/client-mimic/prompts/...`).
   parity with official backends.
 - Not mimicked: Codex ChatGPT account headers, full Claude beta/thinking matrix,
   tool naming quirks, TLS/HTTP2 fingerprints.
-- Identity writes merge only the current session record under a lock, so an old
-  in-memory snapshot cannot roll back another conversation's reset. Lock timeouts
-  skip lifecycle writes; explicit resets fail without changing runtime state.
+- Config saves read/modify/write the latest snapshot under a strict per-session
+  lock. Invalid/unreadable snapshots are reported, not silently overwritten with
+  globals on startup; header/body mimic is disabled if config initialization fails.
+- Independent SDK runtimes with different Pi session IDs resolve their compaction
+  services separately. `wrapProviders` changes the model registry for its runtime.
+  When SDK hosts explicitly share a model registry, use the session-keyed
+  rewrite service for compaction and keep `wrapProviders` empty.
+- Identity writes merge only the current session record under a separate lock,
+  so an old in-memory snapshot cannot roll back another conversation's reset.
+  Lock timeouts skip lifecycle identity writes; an explicit reset's identity-save
+  failure leaves IDs unchanged. Later reset stages can fail after IDs are saved.
 - `wrapProviders` is for **Anthropic Messages** providers with a Claude-shaped
   profile only, not Codex providers. Wrappers use the public
   `@earendil-works/pi-ai/compat` entrypoint explicitly (also compatible with
   Pi's extension-loader aliases).
-- `turn_id` is minted in `before_provider_headers`; body hook reuses the same
-  in-memory state. If hook ordering ever changes, revisit request-scoped ids.
+- The normal header/body hooks share a request snapshot with one Codex `turn_id`.
+  Compaction and test probes capture their own snapshots.
 
 ## Rewrite service (for other extensions)
 
 Pi's compaction and other out-of-band provider calls bypass the
 `before_provider_headers` / `before_provider_request` hooks. To let those calls
-carry the same client identity, this extension publishes its rewrite logic on a
-process-global, versioned service:
+carry the same client identity, this extension publishes a process-wide registry
+of versioned services, indexed by the Pi session ID.
 
 ```ts
-const KEY = Symbol.for("pi.client-mimic.rewrite-service");
-const service = globalThis[KEY]; // may be undefined
-if (service?.version === 1 && service.activeProfile()) {
-  service.rewriteHeaders(headers, { provider, api, id }); // mints turn_id
-  const { payload } = service.patchPayload(body, { provider, api, id });
+const KEY = Symbol.for("pi.client-mimic.rewrite-service-registry");
+const registry = globalThis[KEY];
+const published = registry instanceof Map
+  ? registry.get(ctx.sessionManager.getSessionId())
+  : undefined;
+if (published?.version === 1) {
+  const service = published.snapshot?.() ?? published;
+  if (service.activeProfile()) {
+    service.rewriteHeaders(headers, { provider, api, id });
+    const { payload } = service.patchPayload(body, { provider, api, id });
+  }
 }
 ```
 
-- Same logic as the hooks (single source of truth): headers, Codex body
-  identity, Claude metadata + billing preamble, Responses-Lite contract.
-- Order matters: `rewriteHeaders` mints the per-request identity, so call it
-  before `patchPayload` — exactly like the two hooks for a normal turn.
-- Ownership is instance-scoped: `session_shutdown` unpublishes only this
-  instance's service, so `/reload` and session replacement never remove a
-  successor's registration.
-- Failure containment lives in the service: a header or body failure returns
-  `{ profile: null, skipped }` and leaves the request unmodified. Consumers
-  should additionally treat a missing/unsupported service as "no rewriting".
-- Consumers: `compact-model` applies it to compaction summarization requests and
-  its `/compact-model test` probe.
+- The service shares header and body rewrite logic with ordinary requests.
+- Call `rewriteHeaders` before `patchPayload` and reuse one snapshot for both.
+- `session_shutdown` unpublishes only that instance's entry for the session.
+- Missing, inactive, or incompatible entries mean the consumer uses its ordinary
+  request path. Legacy clients can still read `pi.client-mimic.rewrite-service`.
+  Session-aware clients use the keyed registry whenever it exists.
+- `compact-model` uses the current session's entry for compaction and for its
+  `/compact-model test` probe.
 
 Tests: `npm run test:service` (jiti, no `--experimental-strip-types` needed).
 
@@ -371,13 +588,18 @@ Tests: `npm run test:service` (jiti, no `--experimental-strip-types` needed).
 
 Ordered by likely value. **Do not implement until a gateway or bug forces it.**
 
-### Done recently
+### Recent / in-progress changes
 
+- Full session-config snapshots separate from the bounded identity store;
+  ordinary commands persist session-only settings, explicit `defaults` edits globals
+- Temporary startup flag, one-time fork copies, and restore on reload, resume, or startup
+- `/mimic reset-config` adopts the global template while retaining IDs;
+  `/mimic reset-ids` resets only the current session to built-ins and refreshes npm versions
 - `/mimic reset-ids` + `/mimic ids`; atomic session-local overrides for both clients
 - Fresh wrapper options per call; off/profile changes no longer leave stale Claude IDs
 - Ordinary `/new` creates a root instead of accidentally inheriting the previous session
 - Hook integration tests for reset, persistence, isolation, error paths and custom profiles
-- Cross-process lock + merge-on-write for Codex identity / Claude session map / device id
+- Cross-process lock + merge-on-write for the unified, bounded conversation identity map
 - Claude body helpers extracted to `claude-body.ts`
 - Shared `ids.ts` + `fs-util.ts`
 
@@ -453,26 +675,35 @@ A/B one field at a time. Common hard gates: non-empty Claude-shaped `system`,
 
 ### 4. Config footguns
 
-- `systemPrompt.file` is relative to `~/.pi/agent`
-- two versions: CLI → `version` / `/mimic update`; Stainless → `templateVars.stainless_version` (manual)
-- `anthropic-beta` is **merged** with pi’s betas (do not wipe thinking flags)
+- `systemPrompt.file` is relative to the agent directory (`~/.pi/agent` by default).
+- Two versions: CLI → `version` / `/mimic update`; Stainless → `templateVars.stainless_version` (manual).
+- `anthropic-beta` is **merged** with pi’s betas (do not wipe thinking flags).
+- Global template edits and `defaults update` do not affect an existing session
+  on reload; change its snapshot or explicitly adopt defaults with `reset-config`.
 
 ### 5. Upgrade checklist
 
 1. Capture one real request and diff against pi+mimic.
-2. `/mimic update claude-code` (CLI `{version}`).
-3. Update `templateVars.stainless_version` if the wire SDK version changed.
-4. Append new required beta flags if needed.
-5. Update `prompts/claude-code.md` if identity text changed.
-6. `/reload` or restart pi; smoke the real gateway.
+2. `/mimic update claude-code` persists this session's CLI `{version}`. Use
+   `/mimic defaults update claude-code` separately for future sessions.
+3. Update `templateVars.stainless_version` in the intended session config if
+   the wire SDK version changed; append new required beta flags if needed.
+   If editing the global template instead, explicitly `/mimic reset-config`
+   afterward to adopt it (keeps IDs, replaces all current-session config).
+4. Update `prompts/claude-code.md` if identity text changed; file contents are
+   external to the snapshot.
+5. After manual session-file edits, `/reload` or restart Pi and smoke the real
+   gateway. Reload restores the session snapshot; it does not reapply globals
+   or the launch flag.
 
 ### 6. Files
 
 | path | role |
 |------|------|
-| `~/.pi/agent/client-mimic.config.json` | live config |
-| `~/.pi/agent/client-mimic.sessions.json` | unified conversation identity map (Codex + Claude) |
+| `~/.pi/agent/client-mimic.config.json` | global template for future sessions |
+| `~/.pi/agent/client-mimic/session-configs/<sha256-of-Pi-session-ID>.json` | full schema-v1 session config snapshot; no automatic eviction |
+| `~/.pi/agent/client-mimic.sessions.json` | unified conversation identity map (Codex + Claude); bounded to 200 records |
 | `extensions/client-mimic/config.example.json` | tracked template |
-| `index.ts` / `config.ts` / `codex-identity.ts` | hooks + identity |
+| `index.ts` / `config.ts` / `session-config.ts` / `codex-identity.ts` | hooks + global/session config + identity |
 | `prompts/claude-code.md` / `prompts/codex.md` | seed system prompts |
 | `~/.pi/agent/models.json` | provider endpoint / key |

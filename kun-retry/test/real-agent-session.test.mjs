@@ -4,6 +4,7 @@ import { AgentSession } from "@earendil-works/pi-coding-agent";
 import { bindRetryHooks, installConstantDelayPatch } from "../retry-patch.ts";
 import { registerSession, resolveSession } from "../session-registry.ts";
 import { beginSoftAbort, installSoftAbortPatch } from "../soft-abort.ts";
+import { registerSyntheticRequest } from "./synthetic-request.mjs";
 
 /**
  * REAL SDK retry/classification/post-run/abort methods, with fake session state
@@ -23,11 +24,13 @@ const retryableMessage = () => ({
 	errorMessage: "[stall-watchdog-retry] provider returned error; treating stalled provider stream as retryable.",
 });
 
+const syntheticRequests = [];
 function makeRealSession({ settings = {}, manager = {}, attempt = 0 } = {}) {
 	const session = Object.create(AgentSession.prototype);
 	const events = [];
 	const omitted = [];
 	let agentAborts = 0;
+	let requestAborts = 0;
 	const coreSettings = { ...CORE_SETTINGS, ...settings };
 	session.sessionManager = manager;
 	session.settingsManager = { getRetrySettings: () => coreSettings };
@@ -44,7 +47,10 @@ function makeRealSession({ settings = {}, manager = {}, attempt = 0 } = {}) {
 		state: { messages: [], model: { provider: "test", id: "no-network", contextWindow: 128_000 } },
 		hasQueuedMessages: () => false,
 	};
-	return { session, events, omitted, coreSettings, agentAborts: () => agentAborts };
+	const request = registerSyntheticRequest(session, { onAbort: () => requestAborts++ });
+	syntheticRequests.push(request);
+	return { session, events, omitted, coreSettings, request,
+		agentAborts: () => agentAborts, requestAborts: () => requestAborts };
 }
 
 const constantHooks = (targetMs, overrides = {}) => ({
@@ -80,7 +86,10 @@ async function realRetryDelay({ targetMs, attemptOnEntry = 0, settings = {} }) {
 }
 
 test.beforeEach(() => mock.timers.enable({ apis: ["setTimeout", "Date"] }));
-test.afterEach(() => mock.timers.reset());
+test.afterEach(() => {
+	mock.timers.reset();
+	for (const request of syntheticRequests.splice(0)) request.cleanup();
+});
 
 test("real SDK has adapter internals and soft abort never patches user abort", () => {
 	for (const name of ["_prepareRetry", "_handlePostAgentRun", "_bindExtensionCore", "bindExtensions", "abort"]) {
@@ -221,15 +230,21 @@ test("soft abort capture precedes real _bindExtensionCore binding, including rel
 	capture(probe.session);
 	assert.equal(resolveSession(manager), probe.session);
 	assert.equal(beginSoftAbort(manager), "direct");
-	assert.equal(probe.agentAborts(), 1);
+	assert.equal(probe.requestAborts(), 1);
+	assert.equal(probe.agentAborts(), 0);
+	assert.equal(probe.request.signal.aborted, true);
+	assert.equal(probe.request.parent.signal.aborted, false);
 	assert.equal(probe.session._agentRunAbortRequested, false);
+	probe.request.cleanup();
 
 	const replacement = makeRealSession({ manager });
 	capture(replacement.session);
 	assert.equal(resolveSession(manager), replacement.session, "reload/construction recaptures owning session");
 	assert.equal(beginSoftAbort(manager), "direct");
-	assert.equal(replacement.agentAborts(), 1);
-	assert.equal(probe.agentAborts(), 1, "old session is no longer targeted");
+	assert.equal(replacement.requestAborts(), 1);
+	assert.equal(replacement.agentAborts(), 0);
+	assert.equal(probe.requestAborts(), 1, "old session is no longer targeted");
+	assert.equal(probe.agentAborts(), 0);
 });
 
 test("bindExtensions wrapper registers before its real body and host injection can capture incomplete state", async () => {
@@ -245,7 +260,8 @@ test("bindExtensions wrapper registers before its real body and host injection c
 	registerSession(probe.session);
 	assert.equal(resolveSession(probe.session.sessionManager), probe.session);
 	assert.equal(beginSoftAbort(probe.session.sessionManager), "direct");
-	assert.equal(probe.agentAborts(), 1);
+	assert.equal(probe.requestAborts(), 1);
+	assert.equal(probe.agentAborts(), 0);
 });
 
 test("soft abort requires exact manager identity and refuses unknown/cancelled/idle/compacting ownership", () => {
@@ -256,7 +272,8 @@ test("soft abort requires exact manager identity and refuses unknown/cancelled/i
 	assert.equal(beginSoftAbort(undefined), "unavailable");
 	assert.equal(beginSoftAbort({ getSessionId: () => "same-id" }), "unavailable");
 	assert.equal(beginSoftAbort(parent.session.sessionManager), "direct");
-	assert.equal(parent.agentAborts(), 1);
+	assert.equal(parent.requestAborts(), 1);
+	assert.equal(parent.agentAborts(), 0);
 	assert.equal(child.agentAborts(), 0);
 	parent.session._agentRunAbortRequested = true;
 	assert.equal(beginSoftAbort(parent.session.sessionManager), "unavailable");
@@ -266,7 +283,8 @@ test("soft abort requires exact manager identity and refuses unknown/cancelled/i
 	parent.session._isAgentRunActive = true;
 	parent.session._compactionAbortController = new AbortController();
 	assert.equal(beginSoftAbort(parent.session.sessionManager), "unavailable");
-	assert.equal(parent.agentAborts(), 1);
+	assert.equal(parent.requestAborts(), 1);
+	assert.equal(parent.agentAborts(), 0);
 	assert.equal(child.agentAborts(), 0);
 });
 
@@ -298,7 +316,8 @@ test("Escape still executes real abort, cancels the backoff and prevents post-ru
 		await AgentSession.prototype.abort.call(probe.session);
 		assert.equal(await pending, false, "real abortRetry cancels sleep");
 		assert.equal(probe.session._agentRunAbortRequested, true);
-		assert.equal(probe.agentAborts(), 2);
+		assert.equal(probe.requestAborts(), 1);
+		assert.equal(probe.agentAborts(), 1, "only the explicit user cancel calls agent.abort");
 		assert.equal(probe.session._retryAttempt, 0);
 		probe.session._lastAssistantMessage = retryableMessage();
 		assert.equal(await AgentSession.prototype._handlePostAgentRun.call(probe.session), false);

@@ -24,6 +24,7 @@ import {
 } from "./config.ts";
 import { bindRetryHooks, formatDelay, installConstantDelayPatch, parseConstantDelayMs } from "./retry-patch.ts";
 import { beginSoftAbort, installSoftAbortPatch } from "./soft-abort.ts";
+import { bindRequestMiddleware } from "../shared/request-runtime.ts";
 import { resolveSession } from "./session-registry.ts";
 import { createRetryStatus } from "./status.ts";
 import { createRetryDiagnostics } from "./diagnostics.ts";
@@ -51,6 +52,7 @@ import {
 const STALL_WATCHDOG_TAG = "[stall-watchdog-retry]";
 const STALL_TIMEOUT_FLAG = "retry-stall-timeout-ms";
 const STALL_TIMEOUT_ENV = "PI_RETRY_STALL_TIMEOUT_MS";
+const REQUEST_RUNTIME_KEY = Symbol.for("kun-retry.requestRuntime");
 
 type StatusContext = Pick<ExtensionContext, "hasUI" | "ui">;
 
@@ -152,6 +154,7 @@ export default function kunRetry(pi: ExtensionAPI) {
 		diagnostics: ReturnType<typeof createRetryDiagnostics>;
 		watchdog: ReturnType<typeof createStallWatchdog>;
 		unbindRetryHooks?: () => void;
+		unbindRequestMiddleware?: () => void;
 		unsubscribe?: () => void;
 		disposed: boolean;
 		softAbortWarned: boolean;
@@ -366,11 +369,12 @@ export default function kunRetry(pi: ExtensionAPI) {
 		// The status config callback disables an obsolete owner's stable footer.
 		owner.status.clear();
 		owner.status.dispose();
-		for (const cleanup of [owner.unbindRetryHooks, owner.unsubscribe]) {
+		for (const cleanup of [owner.unbindRetryHooks, owner.unbindRequestMiddleware, owner.unsubscribe]) {
 			try { cleanup?.(); } catch { /* shutdown remains idempotent */ }
 		}
 		owner.diagnostics.dispose();
 		owner.unbindRetryHooks = undefined;
+		owner.unbindRequestMiddleware = undefined;
 		owner.unsubscribe = undefined;
 		owner.notifyUI = undefined;
 		owner.manager = undefined;
@@ -419,6 +423,10 @@ export default function kunRetry(pi: ExtensionAPI) {
 			disposed: false, softAbortWarned: false, requestSignal: undefined, lastIncomingUiAt: 0,
 		};
 		runtime = owner;
+		// A no-op middleware enables request-scoped cancellation even without stream-tail-guard.
+		const requestBinding = bindRequestMiddleware(manager, REQUEST_RUNTIME_KEY, () => ({}));
+		owner.unbindRequestMiddleware = requestBinding.dispose;
+		if (!requestBinding.installed) record(owner, "request_binding_unavailable", { reason: requestBinding.reason });
 		status.capture(ctx);
 		owner.unbindRetryHooks = bindRetryHooks(manager, {
 			getConstantDelayMs: () => isCurrent(owner) && cfg.enabled ? cfg.constantDelayMs : 0,

@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { forgetSession, installSessionRegistry, resolveSession } from "../session-registry.ts";
-import { beginSoftAbort, installSoftAbortPatch } from "../soft-abort.ts";
+import { beginSoftAbort, canSoftAbort, installSoftAbortPatch } from "../soft-abort.ts";
+import { registerSyntheticRequest } from "./synthetic-request.mjs";
 
 function makeClass() {
 	return class Session {
@@ -23,8 +24,11 @@ test("core binding captures exact identity on construction/reload without touchi
 	const first = new Class(), second = new Class();
 	assert.equal(first._bindExtensionCore(), "core bound"); second._bindExtensionCore();
 	assert.equal(resolveSession(first.sessionManager), first);
+	const request = registerSyntheticRequest(first);
 	assert.equal(beginSoftAbort(first.sessionManager), "direct");
-	assert.equal(first.softAborts, 1); assert.equal(second.softAborts, 0);
+	assert.equal(request.signal.aborted, true); assert.equal(request.parent.signal.aborted, false);
+	assert.equal(first.softAborts, 0); assert.equal(second.softAborts, 0);
+	request.cleanup();
 	assert.equal(beginSoftAbort({}), "unavailable"); assert.equal(beginSoftAbort(), "unavailable");
 	forgetSession(first); assert.equal(resolveSession(first.sessionManager), undefined);
 	first._bindExtensionCore(); assert.equal(resolveSession(first.sessionManager), first);
@@ -49,6 +53,7 @@ test("stale shutdown does not remove replacement using same manager", () => {
 test("user cancellation, compaction, idle stream fail closed", async () => {
 	const Class = makeClass(); installSoftAbortPatch(Class);
 	const session = new Class(); session._bindExtensionCore();
+	const request = registerSyntheticRequest(session);
 	for (const field of ["_agentRunAbortRequested", "isCompacting"]) {
 		session[field] = true;
 		assert.equal(beginSoftAbort(session.sessionManager), "unavailable"); session[field] = false;
@@ -57,6 +62,28 @@ test("user cancellation, compaction, idle stream fail closed", async () => {
 	session.isStreaming = true; assert.equal(beginSoftAbort(session.sessionManager), "direct");
 	await session.abort(); assert.equal(session.hardAborts, 1);
 	assert.equal(beginSoftAbort(session.sessionManager), "unavailable");
+	assert.equal(session.softAborts, 0);
+	request.cleanup();
+});
+
+test("soft abort requires a live registered request owned by the current session parent", () => {
+	const Class = makeClass(); installSoftAbortPatch(Class);
+	const session = new Class(); session._bindExtensionCore();
+	assert.equal(canSoftAbort(session.sessionManager), false);
+	assert.equal(beginSoftAbort(session.sessionManager), "unavailable", "agent.abort is never a fallback");
+	const request = registerSyntheticRequest(session);
+	assert.equal(canSoftAbort(session.sessionManager), true);
+	session.agent.signal = new AbortController().signal;
+	assert.equal(canSoftAbort(session.sessionManager), false);
+	assert.equal(beginSoftAbort(session.sessionManager), "unavailable");
+	session.agent.signal = undefined;
+	assert.equal(canSoftAbort(session.sessionManager), false);
+	session.agent.signal = request.parent.signal;
+	request.parent.abort();
+	assert.equal(canSoftAbort(session.sessionManager), false);
+	assert.equal(beginSoftAbort(session.sessionManager), "unavailable");
+	assert.equal(session.softAborts, 0);
+	request.cleanup();
 });
 
 test("manager replacement cannot resolve a stale alias", () => {

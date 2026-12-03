@@ -43,9 +43,8 @@ pi 的压缩摘要走 provider `streamSimple`，**不经过**扩展钩子
 靠这两个钩子生效的。所以压缩请求曾会以 pi 的默认指纹发出，对接了客户端指纹
 校验的网关会拒绝压缩（而普通对话正常）。
 
-现在的做法：client-mimic 把同一套改写逻辑发布成进程级服务
-（`Symbol.for("pi.client-mimic.rewrite-service")`），本扩展在压缩请求上按与
-普通回合相同的顺序应用：
+本扩展用 `ctx.sessionManager.getSessionId()` 在进程内查找当前 Pi 会话的
+client-mimic 服务，每次请求捕获一次配置和身份快照。改写顺序和普通回合一致。
 
 1. `rewriteHeaders`（先）：User-Agent / originator / session-id / stainless 等
    头部改写，并为本次请求签发新的 Codex `turn_id`；
@@ -58,7 +57,7 @@ Claude Code 的 `metadata.user_id`、`x-anthropic-billing-header` preamble 一�
 
 降级策略（任一条件不满足即原样发出，压缩绝不因伪装失败而中断）：
 
-- client-mimic 未安装 / 已禁用 / `active=off`；
+- client-mimic 未安装、当前会话没有服务、已禁用或 `active=off`。
 - 服务版本不符（契约 `version` 不是 1）；
 - 改写过程抛错（只丢弃该步改写）。
 

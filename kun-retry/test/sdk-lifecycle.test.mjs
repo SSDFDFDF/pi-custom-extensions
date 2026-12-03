@@ -169,7 +169,7 @@ test("kun-retry: complete offline SDK lifecycle", { timeout: 30_000 }, async (t)
 				const output = createAssistantMessageEventStream();
 				const request = {
 					messages: structuredClone(context.messages), options,
-					started: deferred(), signal: options.signal,
+					started: deferred(), signal: options.signal, parentSignal: session.agent.signal,
 				};
 				requests.push(request);
 				// Behave like a local provider: forward lifecycle callbacks, never
@@ -274,11 +274,17 @@ test("kun-retry: complete offline SDK lifecycle", { timeout: 30_000 }, async (t)
 				settingsManager, sessionManager: manager, resourceLoader: loader, noTools: "all",
 			});
 			const session = result.session;
+			let agentAborts = 0;
+			const abortAgent = session.agent.abort;
+			st.mock.method(session.agent, "abort", function (...args) {
+				agentAborts++;
+				return abortAgent.apply(this, args);
+			});
 			const events = [];
 			session.subscribe((event) => events.push(event));
 			const probe = {
 				session, manager, runtime, loader, settingsManager, requests, events, errors,
-				providerErrors, generations, lifecycle, captures,
+				providerErrors, generations, lifecycle, captures, agentAborts: () => agentAborts,
 				setStreamPolicy(next) { streamPolicy = next; },
 				// SDK dispose invalidates ctx but does not emit shutdown. Embedders
 				// emit it through the real runner before dispose (as SDK modes do).
@@ -478,9 +484,15 @@ test("kun-retry: complete offline SDK lifecycle", { timeout: 30_000 }, async (t)
 		await bounded(Promise.all([aStarted.promise, bStarted.promise]), "both live local streams");
 		assert.equal(canSoftAbort(a.manager), true);
 		assert.equal(canSoftAbort(b.manager), true);
+		assert.equal(a.session.agent.signal, a.requests[0].parentSignal);
+		assert.notEqual(a.requests[0].signal, a.requests[0].parentSignal);
 		assert.equal(beginSoftAbort(a.manager), "direct");
+		assert.equal(a.session.agent.signal, a.requests[0].parentSignal, "soft abort does not replace the parent signal");
 		await aPending;
 		assert.equal(a.requests[0].signal.aborted, true);
+		assert.equal(a.requests[0].parentSignal.aborted, false);
+		assert.equal(a.agentAborts(), 0);
+		assert.equal(b.agentAborts(), 0);
 		assert.equal(a.session._agentRunAbortRequested, false, "direct abort never sets the user-cancel flag");
 		assert.equal(b.requests[0].signal.aborted, false, "B is still actively streaming");
 		assert.equal(b.session.isStreaming, true);
@@ -505,6 +517,14 @@ test("kun-retry: complete offline SDK lifecycle", { timeout: 30_000 }, async (t)
 		await stalled.prompt();
 		assert.equal(stalled.requests.length, 2);
 		assert.equal(stalled.requests[0].signal.aborted, true);
+		assert.equal(stalled.requests[0].parentSignal.aborted, false, "watchdog preserves the parent run signal");
+		assert.notEqual(stalled.requests[0].signal, stalled.requests[0].parentSignal);
+		assert.notEqual(stalled.requests[0].signal, stalled.requests[1].signal, "retry receives a fresh child signal");
+		assert.equal(stalled.requests[1].signal.aborted, false);
+		assert.equal(stalled.requests[1].parentSignal.aborted, false);
+		assert.equal(stalled.agentAborts(), 0, "watchdog never calls agent.abort");
+		assert.equal(idle.agentAborts(), 0);
+		assert.equal(canSoftAbort(stalled.manager), false, "settled stream registration is cleaned up");
 		assert.equal(idle.requests.length, 0, "other session remains untouched");
 		assert.equal(idle.session.isIdle, true);
 		const failed = stalled.manager.getEntries().find((entry) => entry.type === "message" && entry.message.role === "assistant" && entry.message.stopReason === "error");
@@ -528,6 +548,9 @@ test("kun-retry: complete offline SDK lifecycle", { timeout: 30_000 }, async (t)
 		await bounded(probe.session.abort(), "real user abort");
 		await pending;
 		assert.equal(probe.requests.length, 1);
+		assert.equal(probe.requests[0].parentSignal.aborted, true);
+		assert.equal(probe.requests[0].signal.aborted, true, "user cancel propagates to the child");
+		assert.equal(probe.agentAborts(), 1, "explicit user cancel still calls the original agent abort");
 		assert.deepEqual(retryStarts(probe), []);
 		const aborted = assistants(probe.manager.buildSessionProjection().messages).at(-1);
 		assert.equal(aborted.stopReason, "aborted");

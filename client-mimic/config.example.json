@@ -10,6 +10,7 @@
   "_wrapProviders_comment": "Provider ids (from models.json) whose streamSimple should be wrapped at the provider level so Claude-Code body patches (metadata.user_id, billing/identity system preamble, and the thinking+output_config identity pair) also apply on code paths that bypass before_provider_request — chiefly context compaction, which calls the provider streamSimple directly without an onPayload. Only active when a Claude-Code-shaped profile (ensureMetadataUserId/prependBillingSystem) is effective. Empty array = disabled. Example: [\"custom-jcp-966112-xyz-cc\"]",
   "profiles": {
     "codex": {
+      "version": "0.173.0",
       "systemPrompt": {
         "_comment": "Example: present a Codex-style prompt for this profile. Path is relative to ~/.pi/agent, so this resolves to the git-tracked seed file that restores with the repo. apply: replace | prepend | append.",
         "mode": "file",
@@ -18,6 +19,7 @@
       }
     },
     "codex-lite": {
+      "version": "0.173.0",
       "_comment": "Use for Codex models whose metadata enables Responses Lite, such as gpt-5.6-sol. The built-in profile performs the body conversion; only prompt behavior is overridden here.",
       "systemPrompt": {
         "mode": "file",
@@ -26,16 +28,23 @@
       }
     },
     "claude-code": {
-      "version": "2.1.198",
+      "version": "2.1.335",
       "ensureMetadataUserId": true,
       "prependBillingSystem": true,
       "templateVars": {
-        "stainless_version": "0.94.0"
+        "stainless_version": "0.128.0"
       },
       "systemPrompt": {
         "mode": "file",
         "file": "extensions/client-mimic/prompts/claude-code.md",
         "apply": "replace"
+      }
+    },
+    "antigravity": {
+      "version": "1.5.23",
+      "templateVars": {
+        "antigravity_cl": "1035033525",
+        "antigravity_auth_method": "consumer"
       }
     }
   }

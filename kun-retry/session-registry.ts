@@ -1,7 +1,7 @@
 /** Internal SDK adapter: identity is the SessionManager object, never an ID or last context. */
 export interface RegisteredSession {
 	sessionManager?: object;
-	agent?: { abort?: () => void };
+	agent?: { signal?: AbortSignal };
 	_agentRunAbortRequested?: boolean;
 	isStreaming?: boolean;
 	isCompacting?: boolean;
