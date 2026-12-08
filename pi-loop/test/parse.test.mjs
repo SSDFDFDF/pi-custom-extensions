@@ -125,6 +125,8 @@ test("`in <duration>` schedules a single delayed task", () => {
 	const action = parseCommand("in 10m 检查日志", NOON);
 	assert.equal(action.kind, "start");
 	if (action.kind !== "start") return;
+	// Keep the relative delay so tools can start counting after user confirmation.
+	assert.equal(action.delayMs, 600_000);
 	// A plain one-shot: no repeat interval, exactly one run.
 	assert.deepEqual(action.spec, {
 		intervalMs: undefined,
@@ -159,6 +161,7 @@ test("`at <time>` schedules a one-shot at a clock time", () => {
 	const action = parseCommand("at 15:30 部署", NOON);
 	assert.equal(action.kind, "start");
 	if (action.kind !== "start") return;
+	assert.equal(action.delayMs, undefined, "absolute plans are not re-anchored at confirmation");
 	assert.deepEqual(action.spec, {
 		intervalMs: undefined,
 		message: "部署",

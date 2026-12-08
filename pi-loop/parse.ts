@@ -35,7 +35,7 @@ export interface LoopSpec {
 }
 
 export type LoopAction =
-	| { kind: "start"; spec: LoopSpec; note?: string }
+	| { kind: "start"; spec: LoopSpec; note?: string; delayMs?: number }
 	| { kind: "stop" }
 	| { kind: "pause" }
 	| { kind: "resume" }
@@ -320,7 +320,7 @@ export function parseCommand(raw: string, now: number = Date.now()): LoopAction 
 	}
 
 	const message = tokens.slice(index).join(" ").trim() || DEFAULT_MESSAGE;
-	return { kind: "start", spec: { intervalMs, message, limit, immediate, startAt }, note };
+	return { kind: "start", spec: { intervalMs, message, limit, immediate, startAt }, note, delayMs };
 }
 
 /** One-line human description of a loop spec. */
@@ -335,7 +335,7 @@ export function describeSpec(spec: LoopSpec, ticks = 0, now: number = Date.now()
 				: `${formatDuration(spec.intervalMs ?? 0)} 后`;
 		return `${when}执行一次${done}${instruction}`;
 	}
-	const start = spec.startAt !== undefined ? `${formatDateTime(spec.startAt, now)} 开始 · ` : "";
+	const start = spec.immediate ? "立即开始 · " : spec.startAt !== undefined ? `${formatDateTime(spec.startAt, now)} 开始 · ` : "";
 	const limitText = spec.limit !== undefined ? `共 ${spec.limit} 次` : "不限次数";
 	return `${start}每 ${formatDuration(spec.intervalMs ?? 0)} · ${limitText}${done}${instruction}`;
 }

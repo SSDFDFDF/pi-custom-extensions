@@ -8,14 +8,21 @@ function createHarness() {
 	const entries = [];
 	const notices = [];
 	const statuses = [];
+	const confirmations = [];
 	const handlers = {};
 	let command;
+	let tool;
 	let idle = true;
+	let confirm = async () => true;
 
 	const pi = {
 		registerCommand(name, options) {
 			assert.equal(name, "loop");
 			command = options;
+		},
+		registerTool(options) {
+			assert.equal(options.name, "loop");
+			tool = options;
 		},
 		registerMessageRenderer() {},
 		on(event, handler) {
@@ -33,6 +40,10 @@ function createHarness() {
 		hasUI: true,
 		isIdle: () => idle,
 		ui: {
+			confirm: (title, message, options) => {
+				confirmations.push({ title, message, options });
+				return confirm(title, message, options);
+			},
 			notify: (text, level) => notices.push({ text, level }),
 			setStatus: (key, text) => statuses.push({ key, text }),
 		},
@@ -43,6 +54,10 @@ function createHarness() {
 
 	return {
 		command: () => command,
+		tool: () => tool,
+		execute: (params, signal) => tool.execute("test-loop", params, signal, undefined, ctx),
+		setConfirm: (handler) => { confirm = handler; },
+		confirmations,
 		handlers,
 		messages,
 		entries,
@@ -512,4 +527,266 @@ test("rejects intervals below the minimum", async () => {
 	assert.equal(harness.messages.length, 0);
 	assert.equal(harness.notices.at(-1).level, "warning");
 	assert.match(harness.notices.at(-1).text, /间隔太短/);
+});
+
+test("loop tool has two parameters and explicit opt-in guidance", () => {
+	const harness = createHarness();
+	const tool = harness.tool();
+	assert.equal(tool.exposure, "model-only");
+	assert.equal(tool.executionMode, "sequential");
+	assert.deepEqual(Object.keys(tool.parameters.properties), ["action", "command"]);
+	assert.deepEqual(tool.parameters.properties.action.enum, ["get", "cancel", "pause", "resume", "add", "update"]);
+	assert.match(tool.description, /仅按用户要求/);
+	assert.match(tool.promptGuidelines.join("\n"), /不要主动查询或管理/);
+	assert.match(tool.promptGuidelines.join("\n"), /自动 tick 不算授权/);
+	assert.equal(harness.entries.length, 0);
+	assert.equal(harness.confirmations.length, 0);
+});
+
+test("get reads current loop without confirmation or state changes", async (t) => {
+	mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"] });
+	t.after(() => mock.timers.reset());
+	const h = createHarness();
+	await h.handlers.session_start({ reason: "startup" }, h.ctx);
+	h.ctx.hasUI = false;
+	const empty = await h.execute({ action: "get" });
+	assert.equal(empty.details.current, null);
+	assert.equal(empty.details.changed, false);
+	assert.equal(h.entries.length, 0);
+
+	await h.command().handler("10s x3 检查构建", h.ctx);
+	mock.timers.tick(4_000);
+	const before = h.entries.length;
+	const result = await h.execute({ action: "get" });
+	assert.equal(result.details.current.message, "检查构建");
+	assert.equal(result.details.current.intervalMs, 10_000);
+	assert.equal(result.details.current.limit, 3);
+	assert.equal(result.details.current.remainingMs, 6_000);
+	assert.equal(result.details.current.paused, false);
+	assert.equal(result.details.changed, false);
+	assert.equal(h.entries.length, before);
+	assert.equal(h.confirmations.length, 0);
+	// Returned details are not the mutable running task.
+	result.details.current.message = "篡改快照";
+	mock.timers.tick(6_000);
+	assert.match(h.messages[0].message.content, /检查构建/);
+});
+
+test("agent add/pause/resume/cancel share the command's state and timers", async (t) => {
+	mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"] });
+	t.after(() => mock.timers.reset());
+	const h = createHarness();
+	await h.handlers.session_start({ reason: "startup" }, h.ctx);
+	let result = await h.execute({ action: "add", command: "10s x2 检查构建" });
+	assert.equal(result.details.changed, true);
+	assert.match(h.confirmations[0].message, /当前没有运行中的任务/);
+	assert.match(h.confirmations[0].message, /新任务:.*检查构建/);
+	assert.equal(h.messages.length, 0);
+
+	mock.timers.tick(4_000);
+	result = await h.execute({ action: "pause" });
+	assert.equal(result.details.changed, true);
+	assert.equal(result.details.current.paused, true);
+	assert.equal(result.details.current.remainingMs, 6_000);
+	assert.equal(result.details.current.nextAt, undefined);
+	assert.equal(h.entries.at(-1).data.paused, true);
+	mock.timers.tick(120_000);
+	await h.command().handler("status", h.ctx);
+	assert.match(h.notices.at(-1).text, /已暂停:剩 6s/);
+	assert.equal(h.messages.length, 0);
+
+	result = await h.execute({ action: "resume" });
+	assert.equal(result.details.current.paused, false);
+	assert.equal(result.details.current.remainingMs, 6_000);
+	assert.match(h.confirmations.at(-1).message, /已暂停/);
+	mock.timers.tick(6_000);
+	assert.equal(h.messages.length, 1);
+	assert.equal((await h.execute({ action: "get" })).details.current.ticks, 1);
+
+	result = await h.execute({ action: "cancel" });
+	assert.equal(result.details.changed, true);
+	assert.equal(result.details.current, null);
+	assert.equal(h.entries.at(-1).data.active, false);
+	mock.timers.tick(60_000);
+	assert.equal(h.messages.length, 1);
+	assert.equal(h.confirmations.length, 4);
+});
+
+test("update confirms both tasks and fully replaces a paused loop", async (t) => {
+	mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"] });
+	t.after(() => mock.timers.reset());
+	const h = createHarness();
+	await h.handlers.session_start({ reason: "startup" }, h.ctx);
+	await h.command().handler("10s x5 旧任务", h.ctx);
+	mock.timers.tick(10_000);
+	await h.command().handler("pause", h.ctx);
+	const result = await h.execute({ action: "update", command: "20s x2 新任务" });
+	const preview = h.confirmations.at(-1).message;
+	assert.match(preview, /当前 loop:.*已暂停.*旧任务/);
+	assert.match(preview, /新任务:.*20s.*新任务/);
+	assert.match(preview, /重置次数\/倒计时/);
+	assert.equal(result.details.current.ticks, 0);
+	assert.equal(result.details.current.paused, false);
+	assert.equal(result.details.current.remainingMs, 20_000);
+	mock.timers.tick(19_999);
+	assert.equal(h.messages.length, 1);
+	mock.timers.tick(1);
+	assert.equal(h.messages.length, 2);
+	assert.match(h.messages[1].message.content, /#1\/2.*20s/);
+	assert.match(h.messages[1].message.content, /新任务/);
+});
+
+for (const action of ["add", "update", "cancel", "pause", "resume"]) {
+	test(`refused ${action} leaves the current loop untouched`, async (t) => {
+		mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"] });
+		t.after(() => mock.timers.reset());
+		const h = createHarness();
+		await h.handlers.session_start({ reason: "startup" }, h.ctx);
+		if (action !== "add") await h.command().handler("10s 旧任务", h.ctx);
+		if (action === "resume") await h.command().handler("pause", h.ctx);
+		const before = (await h.execute({ action: "get" })).details.current;
+		const entries = h.entries.length;
+		h.setConfirm(async () => false);
+		const result = await h.execute({ action, ...(["add", "update"].includes(action) ? { command: "20s 新任务" } : {}) });
+		assert.equal(result.details.cancelled, true);
+		assert.equal(result.details.changed, false);
+		assert.deepEqual(result.details.current, before);
+		assert.equal(h.entries.length, entries);
+		assert.equal(h.confirmations.length, 1);
+	});
+}
+
+test("rejects invalid actions/states before asking for confirmation", async (t) => {
+	mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"] });
+	t.after(() => mock.timers.reset());
+	const h = createHarness();
+	await h.handlers.session_start({ reason: "startup" }, h.ctx);
+	for (const params of [
+		{ action: "cancel" }, { action: "pause" }, { action: "resume" },
+		{ action: "update", command: "10s" }, { action: "add" },
+		{ action: "add", command: "stop" }, { action: "add", command: "1s" },
+		{ action: "add", command: "in 10m now" },
+		{ action: "add", command: "999999999999999999999s" },
+		{ action: "get", command: "10s" },
+	]) {
+		const result = await h.execute(params);
+		assert.equal(result.isError, true, JSON.stringify(params));
+		assert.equal(result.details.changed, false);
+	}
+	await h.command().handler("10s", h.ctx);
+	assert.equal((await h.execute({ action: "add", command: "20s" })).isError, true);
+	assert.equal((await h.execute({ action: "resume" })).isError, true);
+	await h.command().handler("pause", h.ctx);
+	assert.equal((await h.execute({ action: "pause" })).isError, true);
+	assert.equal(h.confirmations.length, 0);
+});
+
+test("no UI, failed confirmation, and abort never change the loop", async (t) => {
+	mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"] });
+	t.after(() => mock.timers.reset());
+	const h = createHarness();
+	await h.handlers.session_start({ reason: "startup" }, h.ctx);
+	await h.command().handler("10s 旧任务", h.ctx);
+	const entries = h.entries.length;
+	h.ctx.hasUI = false;
+	assert.equal((await h.execute({ action: "update", command: "20s 新任务" })).isError, true);
+	assert.equal(h.confirmations.length, 0);
+	h.ctx.hasUI = true;
+	h.setConfirm(async () => { throw new Error("dialog failed"); });
+	assert.equal((await h.execute({ action: "cancel" })).details.cancelled, true);
+
+	const controller = new AbortController();
+	controller.abort();
+	assert.equal((await h.execute({ action: "cancel" }, controller.signal)).details.cancelled, true);
+	assert.equal(h.confirmations.length, 1, "already aborted: no dialog");
+	const mid = new AbortController();
+	h.setConfirm(async (_title, _message, { signal }) => {
+		assert.equal(signal, mid.signal);
+		mid.abort();
+		return true;
+	});
+	assert.equal((await h.execute({ action: "cancel" }, mid.signal)).details.cancelled, true);
+	assert.equal(h.entries.length, entries);
+	mock.timers.tick(10_000);
+	assert.match(h.messages[0].message.content, /旧任务/);
+});
+
+test("approval cannot overwrite a task changed by a command or session switch", async (t) => {
+	mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"] });
+	t.after(() => mock.timers.reset());
+	const h = createHarness();
+	await h.handlers.session_start({ reason: "startup" }, h.ctx);
+	await h.command().handler("10s 旧任务", h.ctx);
+	h.setConfirm(async () => {
+		await h.command().handler("30s 用户的新任务", h.ctx);
+		return true;
+	});
+	const result = await h.execute({ action: "update", command: "20s 过时操作" });
+	assert.equal(result.isError, true);
+	assert.equal(result.details.changed, false);
+	assert.equal(result.details.current.message, "用户的新任务");
+
+	h.setConfirm(async () => {
+		await h.handlers.session_shutdown({}, h.ctx);
+		return true;
+	});
+	const entries = h.entries.length;
+	const stopped = await h.execute({ action: "update", command: "20s 过时操作" });
+	assert.equal(stopped.isError, true);
+	assert.equal(stopped.details.current, null);
+	assert.equal(h.entries.length, entries);
+	mock.timers.tick(60_000);
+	assert.equal(h.messages.length, 0);
+});
+
+test("relative delay starts at confirmation; stale absolute time is rejected", async (t) => {
+	mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"] });
+	t.after(() => mock.timers.reset());
+	const h = createHarness();
+	await h.handlers.session_start({ reason: "startup" }, h.ctx);
+	h.setConfirm(async () => { mock.timers.tick(120_000); return true; });
+	const delayed = await h.execute({ action: "add", command: "in 10s 检查部署" });
+	assert.equal(delayed.details.current.remainingMs, 10_000);
+	mock.timers.tick(9_999);
+	assert.equal(h.messages.length, 0);
+	mock.timers.tick(1);
+	assert.equal(h.messages.length, 1);
+	const target = clockTime(Date.now() + 10_000);
+	const expired = await h.execute({ action: "add", command: `at ${target} 检查上线` });
+	assert.equal(expired.isError, true);
+	assert.match(expired.content[0].text, /已过期/);
+	assert.equal(expired.details.current, null);
+});
+
+test("immediate repeating tasks show their first-tick timing before approval", async (t) => {
+	mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"] });
+	t.after(() => mock.timers.reset());
+	const h = createHarness();
+	await h.handlers.session_start({ reason: "startup" }, h.ctx);
+	await h.execute({ action: "add", command: "3m x5 now 检查构建" });
+	assert.match(h.confirmations[0].message, /新任务:立即开始 · 每 3m/);
+	assert.equal(h.messages.length, 0);
+	mock.timers.tick(0);
+	assert.equal(h.messages.length, 1);
+	assert.equal(h.messages[0].message.details.tick, 1);
+});
+
+test("agent changes persist and paused state restores on reload", async (t) => {
+	mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"] });
+	t.after(() => mock.timers.reset());
+	const h = createHarness();
+	await h.handlers.session_start({ reason: "startup" }, h.ctx);
+	await h.execute({ action: "add", command: "in 10s 检查部署" });
+	mock.timers.tick(4_000);
+	await h.execute({ action: "pause" });
+	await h.handlers.session_shutdown({ reason: "reload" }, h.ctx);
+	const reloaded = createHarness();
+	reloaded.entries.push(...h.entries);
+	await reloaded.handlers.session_start({ reason: "reload" }, reloaded.ctx);
+	const state = (await reloaded.execute({ action: "get" })).details.current;
+	assert.equal(state.paused, true);
+	assert.equal(state.remainingMs, 6_000);
+	await reloaded.execute({ action: "resume" });
+	mock.timers.tick(6_000);
+	assert.equal(reloaded.messages.length, 1);
 });

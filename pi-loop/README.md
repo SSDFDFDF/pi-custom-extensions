@@ -20,6 +20,25 @@
 /loop help                   用法
 ```
 
+## Agent 工具
+
+`loop` 只有两个参数:
+
+- `action`: `get` 获取、`cancel` 取消、`pause` 暂停、`resume` 恢复、`add` 新增、`update` 修改。
+- `command`: 仅 `add/update` 必填,使用完整 `/loop` 参数,不含 `/loop` 前缀。
+
+```json
+{"action":"get"}
+{"action":"add","command":"3m x5 检查构建"}
+{"action":"update","command":"in 10m 检查部署"}
+{"action":"pause"}
+```
+
+仅在用户明确要求时调用,不主动查询或管理;自动 tick 不算管理授权。
+获取无需确认,其他操作先展示当前任务和操作并请求用户确认;无 UI、拒绝或中断均不执行。
+`add` 不覆盖已有任务;`update` 完整替换当前任务,重置次数/倒计时并启动(不保留暂停状态)。
+`in` 的延迟从确认后计算。工具与 `/loop` 共用任务、定时器和持久化状态,原命令行为不变。
+
 ## 语法
 
 ```
@@ -72,7 +91,7 @@
 ```
 pi-loop/
 ├── package.json       pi.extensions 指向 ./index.ts(唯一入口)
-├── index.ts           扩展主体:命令、定时器、状态栏、持久化
+├── index.ts           扩展主体:命令、agent 工具、定时器、状态栏、持久化
 ├── parse.ts           间隔 / 时间 / 参数解析
 └── test/*.test.mjs     单元测试(含 mock timers 驱动的触发逻辑)
 ```

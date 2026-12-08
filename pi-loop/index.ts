@@ -11,14 +11,16 @@
  * /loop help                     用法
  *
  * 实现要点:
- * - 定时器只在命令/会话事件里创建,绝不在 factory 里创建(扩展可能在无会话的调用中加载)
+ * - 定时器只在命令/工具/会话事件里创建,绝不在 factory 里创建(扩展可能在无会话的调用中加载)
  * - 触发时若 agent 正忙则跳过本次;单次任务每 30s 重试,循环任务顺延一个间隔
  * - 长延迟按 1h 分片 re-arm,避免 setTimeout 溢出并容忍时钟跳动
  * - session_shutdown 清理定时器;/reload 后从会话条目里自动恢复任务(过期的单次任务跳过)
  */
 
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { StringEnum } from "@earendil-works/pi-ai";
+import { type AgentToolResult, type ExtensionAPI, type ExtensionContext, truncateHead } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
+import { type Static, Type } from "typebox";
 import {
 	AT_GRACE_MS,
 	DEFAULT_MESSAGE,
@@ -64,6 +66,37 @@ interface PersistedState {
 	remainingMs?: number;
 }
 
+const TOOL_ACTIONS = ["get", "cancel", "pause", "resume", "add", "update"] as const;
+
+export const loopToolSchema = Type.Object({
+	action: StringEnum(TOOL_ACTIONS),
+	command: Type.Optional(Type.String({
+		minLength: 1,
+		maxLength: 8_000,
+		description: "add/update 必填:完整 /loop 参数,不含前缀。如 3m x5 检查构建、in 10m 检查部署、at 15:30 提醒。",
+	})),
+});
+export type LoopToolInput = Static<typeof loopToolSchema>;
+
+/** Serializable task state, without runtime timers. */
+interface LoopSnapshot {
+	message: string;
+	intervalMs?: number;
+	limit?: number;
+	ticks: number;
+	paused: boolean;
+	remainingMs: number;
+	nextAt?: number;
+}
+
+export interface LoopToolDetails {
+	action: LoopToolInput["action"];
+	changed: boolean;
+	current: LoopSnapshot | null;
+	cancelled?: boolean;
+	error?: string;
+}
+
 interface TickDetails {
 	tick: number;
 	limit?: number;
@@ -89,6 +122,8 @@ export default function (pi: ExtensionAPI) {
 	let loop: RunningLoop | undefined;
 	let statusTimer: ReturnType<typeof setInterval> | undefined;
 	let sessionCtx: ExtensionContext | undefined;
+	// Reject approval if the current task/session changed while the dialog was open.
+	let revision = 0;
 
 	const ui = () => (sessionCtx?.hasUI ? sessionCtx.ui : undefined);
 
@@ -212,6 +247,7 @@ export default function (pi: ExtensionAPI) {
 		}
 
 		loop.ticks += 1;
+		revision += 1;
 		const tick = loop.ticks;
 		const details: TickDetails = {
 			tick,
@@ -246,6 +282,7 @@ export default function (pi: ExtensionAPI) {
 		const replaced = Boolean(loop);
 		clearTimers();
 		loop = { ...spec, ticks: resumeTicks, skipped: 0, startedAt: Date.now(), nextAt: 0, pausedRemainingMs };
+		revision += 1;
 		persist();
 		const prefix = replaced ? "替换旧任务," : "";
 		if (pausedRemainingMs !== undefined) {
@@ -264,6 +301,7 @@ export default function (pi: ExtensionAPI) {
 	function pause(): boolean {
 		if (!loop || loop.pausedRemainingMs !== undefined) return false;
 		loop.pausedRemainingMs = Math.max(0, loop.nextAt - Date.now());
+		revision += 1;
 		clearTimers();
 		persist();
 		renderStatus();
@@ -276,6 +314,7 @@ export default function (pi: ExtensionAPI) {
 		if (!loop || loop.pausedRemainingMs === undefined) return false;
 		const remaining = loop.pausedRemainingMs;
 		loop.pausedRemainingMs = undefined;
+		revision += 1;
 		// Keep `startAt` truthful: the first tick now lands after the frozen remainder.
 		if (loop.startAt !== undefined) loop.startAt = Date.now() + remaining;
 		schedule(remaining);
@@ -288,6 +327,7 @@ export default function (pi: ExtensionAPI) {
 		if (!loop) return false;
 		clearTimers();
 		loop = undefined;
+		revision += 1;
 		persist();
 		ui()?.setStatus(STATUS_KEY, undefined);
 		if (note) ui()?.notify(note, "info");
@@ -336,6 +376,127 @@ export default function (pi: ExtensionAPI) {
 		}
 	}
 
+	function snapshot(): LoopSnapshot | null {
+		if (!loop) return null;
+		const paused = loop.pausedRemainingMs !== undefined;
+		return {
+			message: loop.message,
+			intervalMs: loop.intervalMs,
+			limit: loop.limit,
+			ticks: loop.ticks,
+			paused,
+			remainingMs: Math.max(0, loop.pausedRemainingMs ?? (loop.nextAt - Date.now())),
+			nextAt: paused ? undefined : loop.nextAt,
+		};
+	}
+
+	function statusText(): string {
+		if (!loop) return "当前没有运行中的任务";
+		return loop.pausedRemainingMs !== undefined
+			? `定时任务已暂停:剩 ${formatDuration(loop.pausedRemainingMs)} · ${describeSpec(loop, loop.ticks, frozenNow(loop))}`
+			: `定时任务运行中:${describeSpec(loop, loop.ticks)} · 下次约 ${formatDuration(Math.max(0, loop.nextAt - Date.now()))} 后`;
+	}
+
+	function toolResult(
+		action: LoopToolInput["action"],
+		text: string,
+		options: { changed?: boolean; cancelled?: boolean; error?: boolean } = {},
+	): AgentToolResult<LoopToolDetails> {
+		const details: LoopToolDetails = {
+			action,
+			changed: options.changed ?? false,
+			current: snapshot(),
+			...(options.cancelled ? { cancelled: true } : {}),
+			...(options.error ? { error: text } : {}),
+		};
+		const output = truncateHead(text);
+		return {
+			content: [{ type: "text", text: output.content + (output.truncated ? "\n[loop 输出已截断;完整任务可通过 /loop status 查看]" : "") }],
+			details,
+			...(options.error ? { isError: true } : {}),
+		};
+	}
+
+	pi.registerTool({
+		name: "loop",
+		label: "Loop",
+		exposure: "model-only",
+		executionMode: "sequential",
+		description: "仅按用户要求管理当前 loop:get 获取,cancel 取消,pause 暂停,resume 恢复,add 新增,update 修改。变更需用户确认;update 完整替换任务并重置次数/倒计时。输出最多 2000 行/50KB。",
+		promptSnippet: "管理当前 loop(仅按用户要求)",
+		promptGuidelines: ["仅在用户明确要求时调用 loop;不要主动查询或管理(自动 tick 不算授权),也不要绕过用户确认。"],
+		parameters: loopToolSchema,
+		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+			const { action, command } = params;
+			if (signal?.aborted) return toolResult(action, "操作已中断,未修改 loop", { cancelled: true });
+			sessionCtx ??= ctx;
+			const configuring = action === "add" || action === "update";
+			if (!configuring && command !== undefined) {
+				return toolResult(action, "command 仅用于 add/update", { error: true });
+			}
+			if (action === "get") return toolResult(action, statusText());
+			if (action === "add" && loop) {
+				return toolResult(action, "当前已有 loop;新增不会覆盖任务,修改请用 update", { error: true });
+			}
+			if (action !== "add" && !loop) return toolResult(action, "当前没有运行中的任务", { error: true });
+			if (action === "pause" && loop?.pausedRemainingMs !== undefined) {
+				return toolResult(action, "定时任务已处于暂停状态", { error: true });
+			}
+			if (action === "resume" && loop?.pausedRemainingMs === undefined) {
+				return toolResult(action, "没有已暂停的任务", { error: true });
+			}
+
+			let proposed: Extract<ReturnType<typeof parseCommand>, { kind: "start" }> | undefined;
+			if (configuring) {
+				if (!command?.trim()) return toolResult(action, "add/update 需要完整 command", { error: true });
+				const parsed = parseCommand(command);
+				if (parsed.kind !== "start") {
+					return toolResult(action, parsed.kind === "error" ? parsed.message : "command 必须是新增任务的参数,不能是控制子命令", { error: true });
+				}
+				if ([parsed.spec.intervalMs, parsed.spec.limit, parsed.spec.startAt].some((n) => n !== undefined && !Number.isSafeInteger(n))) {
+					return toolResult(action, "任务时长、时间或次数超出有效范围", { error: true });
+				}
+				proposed = parsed;
+			}
+			if (!ctx.hasUI) return toolResult(action, "当前模式无法取得用户确认,未修改 loop", { error: true });
+
+			const labels = { cancel: "取消", pause: "暂停", resume: "恢复", add: "新增", update: "修改" };
+			const preview = [`当前 loop:${statusText()}`, `请求操作:${labels[action]}`];
+			if (proposed) {
+				preview.push(`新任务:${describeSpec(proposed.spec)}`);
+				if (proposed.delayMs !== undefined) preview.push(`确认后 ${formatDuration(proposed.delayMs)} 开始`);
+				if (proposed.note) preview.push(proposed.note);
+				if (action === "update") preview.push("替换旧任务,重置次数/倒计时并启动");
+			}
+			const expectedRevision = revision;
+			let confirmed: boolean;
+			try {
+				confirmed = await ctx.ui.confirm(`确认${labels[action]} loop`, preview.join("\n"), { signal });
+			} catch {
+				return toolResult(action, "确认失败或已中断,未修改 loop", { cancelled: true });
+			}
+			if (signal?.aborted || !confirmed) return toolResult(action, "操作已取消,未修改 loop", { cancelled: true });
+			if (revision !== expectedRevision) {
+				return toolResult(action, "当前 loop 已变化,请重新确认", { error: true });
+			}
+
+			if (proposed) {
+				const now = Date.now();
+				const spec = { ...proposed.spec };
+				// Relative delays begin at approval; absolute plans must not silently roll over.
+				if (proposed.delayMs !== undefined) spec.startAt = now + proposed.delayMs;
+				else if (spec.startAt !== undefined && spec.startAt < now - AT_GRACE_MS) {
+					return toolResult(action, "确认期间指定时间已过期,未修改 loop;请重新指定时间", { error: true });
+				}
+				start(spec);
+				if (proposed.note) ui()?.notify(proposed.note, "info");
+			} else if (action === "cancel") stop("定时任务已停止");
+			else if (action === "pause") pause();
+			else if (action === "resume") resume();
+			return toolResult(action, `已${labels[action]} loop\n${statusText()}`, { changed: true });
+		},
+	});
+
 	pi.registerCommand("loop", {
 		description:
 			"定时循环/定时任务:/loop 3m | /loop in 10m | /loop at 15:30 [every <间隔>] [xN] [now] | stop | pause | resume | status",
@@ -380,14 +541,7 @@ export default function (pi: ExtensionAPI) {
 					if (!resume()) ctx.ui.notify("没有已暂停的任务", "warning");
 					return;
 				case "status":
-					ctx.ui.notify(
-						loop
-							? loop.pausedRemainingMs !== undefined
-								? `定时任务已暂停:剩 ${formatDuration(loop.pausedRemainingMs)} · ${describeSpec(loop, loop.ticks, frozenNow(loop))}`
-								: `定时任务运行中:${describeSpec(loop, loop.ticks)} · 下次约 ${formatDuration(Math.max(0, loop.nextAt - Date.now()))} 后`
-							: `当前没有运行中的任务\n${HELP_TEXT}`,
-						"info",
-					);
+					ctx.ui.notify(loop ? statusText() : `${statusText()}\n${HELP_TEXT}`, "info");
 					return;
 				case "help":
 					ctx.ui.notify(HELP_TEXT, "info");
@@ -417,6 +571,7 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("session_start", (event, ctx) => {
+		revision += 1;
 		sessionCtx = ctx;
 		clearTimers();
 		loop = undefined;
@@ -426,6 +581,7 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("session_shutdown", () => {
+		revision += 1;
 		clearTimers();
 		loop = undefined;
 		ui()?.setStatus(STATUS_KEY, undefined);

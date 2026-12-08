@@ -7,7 +7,6 @@
     "noEmit": true,
     "skipLibCheck": true,
     "allowImportingTsExtensions": true,
-    "baseUrl": ".",
     "types": ["node"]
   },
   "include": ["*.ts"]
