@@ -1,0 +1,19 @@
+{
+	"name": "compact-turns",
+	"version": "0.1.0",
+	"description": "Pi extension: trigger native compaction at a model reply limit, including tool calls, per session or globally.",
+	"type": "module",
+	"private": true,
+	"keywords": ["pi-package", "pi-extension", "compaction", "conversation-turns"],
+	"license": "MIT",
+	"scripts": {
+		"test": "node --test test/*.test.mjs"
+	},
+	"devDependencies": {
+		"@earendil-works/pi-coding-agent": "^1.9.0",
+		"jiti": "^2.7.0"
+	},
+	"pi": {
+		"extensions": ["./index.ts"]
+	}
+}
