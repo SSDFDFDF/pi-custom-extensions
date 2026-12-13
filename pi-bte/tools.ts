@@ -38,50 +38,71 @@ const MutationStatusEnum = StringEnum([
 ] as const);
 
 /** create items: subject required; do not pass taskId. */
-const CreateItemSchema = Type.Object({
-	subject: Type.String({
-		minLength: 1,
-		description: "Task title (create).",
-	}),
-	description: Type.Optional(Type.String()),
-	activeForm: Type.Optional(Type.String()),
-	status: Type.Optional(StatusEnum),
-	blocks: Type.Optional(Type.Array(Type.String())),
-	blockedBy: Type.Optional(Type.Array(Type.String())),
-});
+const CreateItemSchema = Type.Object(
+	{
+		subject: Type.String({
+			minLength: 1,
+			description: "Task title (create).",
+		}),
+		description: Type.Optional(Type.String()),
+		activeForm: Type.Optional(Type.String()),
+		status: Type.Optional(StatusEnum),
+		blocks: Type.Optional(Type.Array(Type.String())),
+		blockedBy: Type.Optional(Type.Array(Type.String())),
+	},
+	{ additionalProperties: false },
+);
 
 /** update items: taskId required; patch fields optional. */
-const UpdateItemSchema = Type.Object({
-	taskId: Type.String({
-		minLength: 1,
-		description: "update only: existing task id to patch.",
-	}),
-	status: Type.Optional(MutationStatusEnum),
-	subject: Type.Optional(Type.String()),
-	description: Type.Optional(Type.String()),
-	activeForm: Type.Optional(Type.String()),
-	boardId: Type.Optional(
-		Type.String({
-			description: "update only: move task to board id or empty/standalone.",
+const UpdateItemSchema = Type.Object(
+	{
+		taskId: Type.String({
+			minLength: 1,
+			description: "update only: existing task id to patch.",
 		}),
-	),
-	addBlocks: Type.Optional(Type.Array(Type.String())),
-	addBlockedBy: Type.Optional(Type.Array(Type.String())),
-	removeBlocks: Type.Optional(Type.Array(Type.String())),
-	removeBlockedBy: Type.Optional(Type.Array(Type.String())),
-});
+		status: Type.Optional(MutationStatusEnum),
+		subject: Type.Optional(Type.String()),
+		description: Type.Optional(Type.String()),
+		activeForm: Type.Optional(Type.String()),
+		boardId: Type.Optional(
+			Type.String({
+				description: "update only: move task to board id or empty/standalone.",
+			}),
+		),
+		addBlocks: Type.Optional(Type.Array(Type.String())),
+		addBlockedBy: Type.Optional(Type.Array(Type.String())),
+		removeBlocks: Type.Optional(Type.Array(Type.String())),
+		removeBlockedBy: Type.Optional(Type.Array(Type.String())),
+	},
+	{ additionalProperties: false },
+);
 
-/**
- * Shared items array (union). Runtime normalizers enforce the shape for each action:
- * - create: subject (+ optional status/deps); no taskId
- * - update: taskId (+ patch fields); no bare create-only rows
- */
 const ItemsSchema = Type.Optional(
 	Type.Array(Type.Union([CreateItemSchema, UpdateItemSchema]), {
 		description:
-			"Required for create/update (min 1). create=[{subject,…}]; update=[{taskId,…}]. Do not mix shapes in one call.",
+			"create: [{subject,…}]; update: [{taskId,…}]. Required for both; do not mix row shapes.",
 		minItems: 1,
 	}),
+);
+
+const TaskToolSchema = Type.Object(
+	{
+		action: StringEnum(["create", "update", "get", "list", "clear"] as const),
+		items: ItemsSchema,
+		taskIds: Type.Optional(
+			Type.Array(Type.String(), {
+				description: "get: one or more task ids.",
+				minItems: 1,
+			}),
+		),
+		boardId: Type.Optional(
+			Type.String({
+				description:
+					"create: target board; list/clear: scope, *=all. update moves a task with items[].boardId.",
+			}),
+		),
+	},
+	{ additionalProperties: false },
 );
 
 export function registerTools(
@@ -219,41 +240,61 @@ export function registerTools(
 		},
 	});
 
-	// ─── task (primary, items[] writes) ───────────────────────────────
+	// ─── task (action-specific parameters) ─────────────────────────────
 	pi.registerTool({
 		name: "task",
 		label: "Task",
 		description:
-			"Task tool: create | update | get | list | clear. Writes use items[]. create appends; update patches by taskId (status=deleted removes one).",
-		promptSnippet: "Primary: items[] create/update + list",
+			"Task actions: create/update use items[]; get uses taskIds; list/clear use boardId. create appends; update patches by taskId.",
+		promptSnippet: "create/update: items[]; get: taskIds; list/clear: boardId",
 		promptGuidelines: [
-			"Do not mix create rows (subject) with update rows (taskId) in one call.",
-			"boardId '*' is list/clear only, never on create/update.",
+			"task fields: create items[{subject,…}] (+ boardId); update items[{taskId,…}] (item.boardId moves task); get taskIds; list/clear boardId (optional; *=all).",
 		],
-		parameters: Type.Object({
-			action: StringEnum([
-				"create",
-				"update",
-				"get",
-				"list",
-				"clear",
-			] as const),
-			items: ItemsSchema,
-			taskIds: Type.Optional(
-				Type.Array(Type.String(), {
-					description: "get: one or more task ids.",
-					minItems: 1,
-				}),
-			),
-			boardId: Type.Optional(
-				Type.String({
-					description:
-						"create: target scope (board id or empty/standalone). list/clear: scope, '*'=all. Not for update (use item.boardId to move).",
-				}),
-			),
-		}),
+		parameters: TaskToolSchema,
 
 		async execute(_id, params) {
+			const fieldForAction: Record<string, string> = {
+				create: "items",
+				update: "items",
+				get: "taskIds",
+			};
+			const requiredField = fieldForAction[params.action];
+			if (requiredField && !(requiredField in params)) {
+				return err(store, params.action, `${requiredField} required for ${params.action}`);
+			}
+			if (
+				(params.action === "list" || params.action === "clear") &&
+				(params.items !== undefined || params.taskIds !== undefined)
+			) {
+				return err(store, params.action, "list/clear only accept boardId");
+			}
+
+			const allowedFieldsByAction: Record<string, string[]> = {
+				create: ["action", "items", "boardId"],
+				update: ["action", "items"],
+				get: ["action", "taskIds"],
+				list: ["action", "boardId"],
+				clear: ["action", "boardId"],
+			};
+			const allowedFields = allowedFieldsByAction[params.action] ?? ["action"];
+			const unexpectedFields = Object.keys(params).filter(
+				(field) => !allowedFields.includes(field),
+			);
+			if (unexpectedFields.length) {
+				const fieldsByAction: Record<string, string> = {
+					create: "items (+ optional boardId)",
+					update: "items",
+					get: "taskIds",
+					list: "optional boardId",
+					clear: "optional boardId",
+				};
+				return err(
+					store,
+					params.action,
+					`unexpected field(s): ${unexpectedFields.join(", ")}; ${params.action} accepts ${fieldsByAction[params.action] ?? "no fields"}`,
+				);
+			}
+
 			switch (params.action) {
 				case "list": {
 					const scope = parseListScope(params.boardId);

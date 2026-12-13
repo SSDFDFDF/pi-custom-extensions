@@ -48,7 +48,7 @@ describe("BteStore", () => {
 		assert.equal(t.tasks[0].boardId, b.board.id);
 	});
 
-	it("each board allows its own in_progress", () => {
+	it("allows multiple in_progress tasks in the same scope", () => {
 		const store = new BteStore();
 		const a = store.createBoard({ title: "A" });
 		const b = store.createBoard({ title: "B", activate: false });
@@ -61,17 +61,18 @@ describe("BteStore", () => {
 		);
 		assert.equal(
 			store.createTasks({
+				items: [{ subject: "A2", status: "in_progress" }],
+				boardId: a.board.id,
+			}).ok,
+			true,
+		);
+		assert.equal(store.listTasks(a.board.id).length, 2);
+		assert.equal(
+			store.createTasks({
 				items: [{ subject: "B1", status: "in_progress" }],
 				boardId: b.board.id,
 			}).ok,
 			true,
-		);
-		assert.equal(
-			store.createTasks({
-				items: [{ subject: "A2", status: "in_progress" }],
-				boardId: a.board.id,
-			}).ok,
-			false,
 		);
 	});
 
@@ -136,7 +137,7 @@ describe("BteStore", () => {
 		assert.notEqual(store.listTasks()[0].subject, "hack");
 	});
 
-	it("moving in_progress into busy scope is rejected", () => {
+	it("moving an in_progress task into a populated scope is allowed", () => {
 		const store = new BteStore();
 		const a = store.createBoard({ title: "A" });
 		const b = store.createBoard({ title: "B", activate: false });
@@ -151,7 +152,8 @@ describe("BteStore", () => {
 		const moved = store.updateTasks({
 			items: [{ taskId: mover.tasks[0].id, boardId: a.board.id }],
 		});
-		assert.equal(moved.ok, false);
+		assert.equal(moved.ok, true);
+		assert.equal(store.getTask(mover.tasks[0].id).boardId, a.board.id);
 	});
 
 	it("boardDetails full vs scoped; reconstruct keeps all scopes", () => {
@@ -282,7 +284,7 @@ describe("BteStore", () => {
 		assert.equal(store.createTasks({ items: [] }).ok, false);
 	});
 
-	it("createTasks rejects two in_progress in one batch", () => {
+	it("createTasks allows multiple in_progress in one batch", () => {
 		const store = new BteStore();
 		const bad = store.createTasks({
 			items: [
@@ -290,8 +292,8 @@ describe("BteStore", () => {
 				{ subject: "B", status: "in_progress" },
 			],
 		});
-		assert.equal(bad.ok, false);
-		assert.equal(store.listTasks().length, 0);
+		assert.equal(bad.ok, true);
+		assert.equal(store.listTasks().length, 2);
 	});
 
 	it("createTasks rejects unknown dependency", () => {
@@ -302,7 +304,7 @@ describe("BteStore", () => {
 		assert.equal(bad.ok, false);
 	});
 
-	it("updateTasks rejects two in_progress in same scope", () => {
+	it("updateTasks allows multiple in_progress in the same scope", () => {
 		const store = new BteStore();
 		const c = store.createTasks({
 			items: [{ subject: "A" }, { subject: "B" }],
@@ -313,9 +315,9 @@ describe("BteStore", () => {
 				{ taskId: c.tasks[1].id, status: "in_progress" },
 			],
 		});
-		assert.equal(bad.ok, false);
-		assert.equal(store.getTask(c.tasks[0].id).status, "pending");
-		assert.equal(store.getTask(c.tasks[1].id).status, "pending");
+		assert.equal(bad.ok, true);
+		assert.equal(store.getTask(c.tasks[0].id).status, "in_progress");
+		assert.equal(store.getTask(c.tasks[1].id).status, "in_progress");
 	});
 
 });

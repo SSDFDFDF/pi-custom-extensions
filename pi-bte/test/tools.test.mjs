@@ -197,12 +197,35 @@ describe("registerTools", () => {
 		const result = await tools.get("task").execute("1", {
 			action: "create",
 			items: [
-				{ subject: "A", status: "in_progress" },
-				{ subject: "B", status: "in_progress" },
+				{ subject: "A", blockedBy: ["t99"] },
+				{ subject: "B" },
 			],
 		});
 		assert.equal(result.isError, true);
 		assert.equal(store.listTasks("*").length, 0);
+	});
+
+	it("task rejects fields from a different action", async () => {
+		const { tools, store } = captureTools();
+		const result = await tools.get("task").execute("1", {
+			action: "create",
+			items: [{ subject: "A" }],
+			taskIds: ["t1"],
+		});
+		assert.equal(result.isError, true);
+		assert.match(result.content[0].text, /unexpected field.*create accepts items/i);
+		assert.equal(store.listTasks("*").length, 0);
+	});
+
+	it("task rejects top-level boardId for update", async () => {
+		const { tools } = captureTools();
+		const result = await tools.get("task").execute("1", {
+			action: "update",
+			items: [{ taskId: "t1", status: "completed" }],
+			boardId: "b1",
+		});
+		assert.equal(result.isError, true);
+		assert.match(result.content[0].text, /update accepts items/i);
 	});
 
 	it("task items schema is not Type.Any", () => {

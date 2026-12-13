@@ -27,7 +27,8 @@ task.boardId?     optional link to a board
 
 Rules:
 
-- At most one `in_progress` **per scope** (per board, or among standalone tasks).
+- Multiple `in_progress` tasks are allowed in a scope.
+- Action fields: `create` uses `items[{subject,…}]` plus optional top-level `boardId`; `update` uses `items[{taskId,…}]` (item `boardId` moves the task); `get` uses `taskIds`; `list` / `clear` use optional top-level `boardId`. Do not pass fields for another action.
 - **All write shapes use `items[]` only** (length 1 = single item). No parallel single-field create/update.
 - `create` = **append** (never deletes).
 - `update` = **patch by taskId** (omitted tasks kept; `status:"deleted"` removes a task).

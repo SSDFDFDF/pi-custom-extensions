@@ -19,7 +19,7 @@ export function renderAgentContext(state: BteState): string {
 
 	lines.push("[TASK BOARD]");
 	lines.push(
-		"task actions: create/update use items[]. create=append, update=patch by id (omitted kept; status=deleted removes). clear wipes a scope. One in_progress per board (or standalone).",
+		"task: create items[{subject,…}] (+ boardId); update items[{taskId,…}] (item.boardId moves); get taskIds; list/clear (optional boardId).",
 	);
 
 	if (state.boards.length > 0) {
