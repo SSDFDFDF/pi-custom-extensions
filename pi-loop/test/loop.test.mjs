@@ -3,7 +3,7 @@ import { mock, test } from "node:test";
 import createLoopExtension from "../index.ts";
 
 /** Minimal ExtensionAPI / ExtensionContext stub for the loop extension. */
-function createHarness() {
+function createHarness(sessionId = "test-session") {
 	const messages = [];
 	const entries = [];
 	const notices = [];
@@ -47,7 +47,11 @@ function createHarness() {
 			notify: (text, level) => notices.push({ text, level }),
 			setStatus: (key, text) => statuses.push({ key, text }),
 		},
-		sessionManager: { getEntries: () => entries.map(toSessionEntry) },
+		sessionManager: {
+			getSessionId: () => sessionId,
+			getSessionFile: () => `/sessions/${sessionId}.jsonl`,
+			getEntries: () => entries.map(toSessionEntry),
+		},
 	};
 
 	createLoopExtension(pi);
@@ -84,6 +88,118 @@ function clockTime(ts) {
 	const pad = (value) => String(value).padStart(2, "0");
 	return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
 }
+
+function mockWebLiveness(t) {
+	const key = Symbol.for("@agegr/pi-web/session-liveness/v1");
+	const previous = globalThis[key];
+	const providers = new Set();
+	globalThis[key] = {
+		version: 1,
+		register(provider) {
+			providers.add(provider);
+			return () => providers.delete(provider);
+		},
+	};
+	t.after(() => {
+		if (previous === undefined) delete globalThis[key];
+		else globalThis[key] = previous;
+	});
+	return providers;
+}
+
+test("Pi Web keeps 15m and 20m tasks alive independently across its 10m idle check", async (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"] });
+	const providers = mockWebLiveness(t);
+	const a = createHarness("a");
+	const b = createHarness("b");
+	assert.equal(providers.size, 0, "no registration in the factory");
+	await a.handlers.session_start({ reason: "startup" }, a.ctx);
+	await b.handlers.session_start({ reason: "startup" }, b.ctx);
+	const [first, second] = providers;
+	assert.equal(first.name, "pi-loop");
+	assert.equal(first.sessionId, "a");
+	assert.equal(first.sessionFile, a.ctx.sessionManager.getSessionFile());
+	assert.equal(second.sessionId, "b");
+	assert.equal(first.isActive(), false);
+	await a.command().handler("15m x2 巡检", a.ctx);
+	assert.equal(second.isActive(), false);
+	await b.execute({ action: "add", command: "in 20m 提醒" });
+
+	const minute = 60_000;
+	t.mock.timers.tick(10 * minute);
+	assert.equal(first.isActive(), true);
+	assert.equal(second.isActive(), true);
+	assert.equal(a.messages.length + b.messages.length, 0);
+	t.mock.timers.tick(5 * minute);
+	assert.equal(a.messages.length, 1);
+	assert.equal(first.isActive(), true);
+	b.setIdle(false);
+	t.mock.timers.tick(5 * minute);
+	assert.equal(second.isActive(), true, "busy one-shot still needs its retry");
+	b.setIdle(true);
+	t.mock.timers.tick(30_000);
+	assert.equal(b.messages.length, 1);
+	assert.equal(second.isActive(), false);
+	assert.equal(first.isActive(), true);
+	t.mock.timers.tick(10 * minute - 30_000);
+	assert.equal(a.messages.length, 2);
+	assert.equal(first.isActive(), false, "count limit reached");
+});
+
+test("Pi Web follows pause, resume, replacement and cancellation without accumulating providers", async (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"] });
+	const providers = mockWebLiveness(t);
+	const h = createHarness();
+	await h.handlers.session_start({ reason: "startup" }, h.ctx);
+	const [provider] = providers;
+	await h.command().handler("20m 巡检", h.ctx);
+	assert.equal(provider.isActive(), true);
+	await h.execute({ action: "pause" });
+	assert.equal(provider.isActive(), false);
+	await h.command().handler("resume", h.ctx);
+	assert.equal(provider.isActive(), true);
+	await h.execute({ action: "update", command: "in 2h 复查" });
+	assert.equal(provider.isActive(), true);
+	await h.execute({ action: "cancel" });
+	assert.equal(provider.isActive(), false);
+	assert.deepEqual([...providers], [provider]);
+});
+
+test("Pi Web releases stale providers on reload, session replacement and shutdown", async (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"] });
+	const providers = mockWebLiveness(t);
+	const h = createHarness();
+	await h.handlers.session_start({ reason: "startup" }, h.ctx);
+	await h.command().handler("20m 巡检", h.ctx);
+	await h.handlers.session_shutdown({ reason: "reload" }, h.ctx);
+	assert.equal(providers.size, 0);
+	await h.handlers.session_start({ reason: "reload" }, h.ctx);
+	assert.equal([...providers][0].isActive(), true);
+	const other = createHarness("other").ctx;
+	await h.handlers.session_start({ reason: "new" }, other);
+	assert.equal(providers.size, 1);
+	const [current] = providers;
+	assert.equal(current.sessionId, "other");
+	assert.equal(current.isActive(), false);
+	await h.handlers.session_shutdown({ reason: "quit" }, other);
+	assert.equal(providers.size, 0);
+});
+
+test("a failed Pi Web registration warns without interrupting reload or the timer", async (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"] });
+	mockWebLiveness(t);
+	globalThis[Symbol.for("@agegr/pi-web/session-liveness/v1")].register = () => {
+		throw new Error("registration unavailable");
+	};
+	const h = createHarness();
+	h.entries.push({ customType: "loop-state", data: { active: true, intervalMs: 20 * 60_000, ticks: 2 } });
+	await h.handlers.session_start({ reason: "reload" }, h.ctx);
+	assert.ok(h.notices.some(({ level, text }) => level === "warning" && text.includes("保活注册失败")));
+	t.mock.timers.tick(20 * 60_000);
+	assert.equal(h.messages.length, 1);
+	assert.equal(h.messages[0].message.details.tick, 3);
+	await h.handlers.session_shutdown({ reason: "quit" }, h.ctx);
+});
 
 test("registers the /loop command", () => {
 	const harness = createHarness();

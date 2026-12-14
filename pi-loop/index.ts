@@ -35,6 +35,17 @@ import {
 const STATUS_KEY = "loop";
 const STATE_ENTRY = "loop-state";
 const TICK_TYPE = "loop-tick";
+const WEB_LIVENESS = Symbol.for("@agegr/pi-web/session-liveness/v1");
+
+interface WebLivenessRegistry {
+	version: 1;
+	register(provider: {
+		name: string;
+		sessionId: string;
+		sessionFile?: string;
+		isActive(): boolean;
+	}): () => void;
+}
 
 /** Long delays are armed in chunks so a single setTimeout never overflows. */
 const TIMER_CHUNK_MS = 60 * 60_000;
@@ -122,10 +133,34 @@ export default function (pi: ExtensionAPI) {
 	let loop: RunningLoop | undefined;
 	let statusTimer: ReturnType<typeof setInterval> | undefined;
 	let sessionCtx: ExtensionContext | undefined;
+	let releaseLiveness: (() => void) | undefined;
 	// Reject approval if the current task/session changed while the dialog was open.
 	let revision = 0;
 
 	const ui = () => (sessionCtx?.hasUI ? sessionCtx.ui : undefined);
+
+	/** Pi Web checks this session's live state before idle eviction. Other hosts have no registry. */
+	function bindWebLiveness(ctx?: ExtensionContext): void {
+		try {
+			releaseLiveness?.();
+		} catch {
+			ui()?.notify("Pi Web 会话保活注销失败", "warning");
+		}
+		releaseLiveness = undefined;
+		if (!ctx) return;
+		const registry = (globalThis as typeof globalThis & { [WEB_LIVENESS]?: WebLivenessRegistry })[WEB_LIVENESS];
+		if (registry?.version !== 1 || typeof registry.register !== "function") return;
+		try {
+			releaseLiveness = registry.register({
+				name: "pi-loop",
+				sessionId: ctx.sessionManager.getSessionId(),
+				sessionFile: ctx.sessionManager.getSessionFile() || undefined,
+				isActive: () => sessionCtx === ctx && loop !== undefined && loop.pausedRemainingMs === undefined,
+			});
+		} catch {
+			ui()?.notify("Pi Web 会话保活注册失败，空闲回收可能中断定时任务", "warning");
+		}
+	}
 
 	function renderStatus(): void {
 		const view = ui();
@@ -575,6 +610,7 @@ export default function (pi: ExtensionAPI) {
 		sessionCtx = ctx;
 		clearTimers();
 		loop = undefined;
+		bindWebLiveness(ctx);
 		// Keep the loop alive across /reload; do not auto-start when opening an old session.
 		if (event.reason === "reload") restoreFromSession(ctx);
 		renderStatus();
@@ -584,6 +620,7 @@ export default function (pi: ExtensionAPI) {
 		revision += 1;
 		clearTimers();
 		loop = undefined;
+		bindWebLiveness();
 		ui()?.setStatus(STATUS_KEY, undefined);
 		sessionCtx = undefined;
 	});
