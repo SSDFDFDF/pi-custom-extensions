@@ -4,7 +4,8 @@ Personal custom extensions for the [pi coding agent](https://pi.dev), living in
 `~/.pi/agent/extensions/`. This repo is a backup of hand-written extensions only;
 npm/git package extensions declared in `settings.json` are not tracked here.
 Extensions here are auto-loaded by directory discovery unless they opt out;
-`session-prune/` opts out (see its README) and is loaded explicitly.
+`session-prune/` and `pi-channels/` opt out (see their READMEs) and are loaded
+explicitly.
 
 ## Extensions
 
@@ -17,9 +18,10 @@ Extensions here are auto-loaded by directory discovery unless they opt out;
 | `pi-bte/` | dir | Task and board tracking, with agent tools and a TUI. |
 | `pi-loop/` | dir | Scheduled prompt loops and one-shot reminders. |
 | `stream-tail-guard/` | dir | Close completed SSE streams while preserving provider validation and request cancellation; shares request ownership with `kun-retry`. |
-| `pi-channels/` | dir | Multi-channel companion (Telegram first): queue, progress drafts, media, attach, connect lock. Replaces `@llblab/pi-telegram`. |
+| `pi-channels/` | dir (**opt-in**) | Multi-channel companion (Telegram first): queue, progress drafts, media, attach, connect lock. Replaces `@llblab/pi-telegram`. **Not auto-discovered** — no `index.ts` and no `pi.extensions` manifest; load it per session with `pi -e ~/.pi/agent/extensions/pi-channels/extension.ts`. |
 | `prompt-cache-key/` | dir | Session-affinity `X-Session-ID` header on every provider request (default on), plus an opt-in `prompt_cache_key` body field for OpenAI-compatible Chat Completions endpoints, with per-provider auto-disable when a gateway rejects a parameter. |
 | `compact-model/` | dir | Run compaction with a dedicated provider/model while retaining Pi's summary format and cut points. Uses the current session's client-mimic service for compaction requests. `/compact-model` command. |
+| `compact-turns/` | dir | `/compact-turns` triggers compaction every N completed exchanges in the current session or globally, with independent counters. |
 | `session-prune/` | dir (**opt-in**) | Trim the current session context to the messages that still matter: the `session_prune` agent tool + `/prune` command on top of append-only `ContextEditEntry`s (targeted pruning instead of compaction, with undo and tool-call/result safety). **Not auto-discovered** — no `index.ts` and no `pi.extensions` manifest; load it per session with `pi -e ~/.pi/agent/extensions/session-prune/extension.ts`. |
 
 ## Layout
@@ -27,8 +29,9 @@ Extensions here are auto-loaded by directory discovery unless they opt out;
 Source files live directly in the directory named for the extension or channel
 package, without an intermediate `src/` directory. Auto-loaded extensions declare
 `pi.extensions: ["./index.ts"]` in `package.json`; that root `index.ts` contains
-the implementation. `pi-channels/index.ts` delegates to its named packages.
-`session-prune` keeps its explicit `extension.ts` entry and remains opt-in.
+the implementation. `pi-channels/extension.ts` delegates to its named packages.
+`session-prune` and `pi-channels` keep their explicit `extension.ts` entries and
+remain opt-in.
 
 ```
 ~/.pi/agent/extensions/
@@ -41,6 +44,9 @@ the implementation. `pi-channels/index.ts` delegates to its named packages.
 │   ├── index.ts
 │   ├── config.ts
 │   ├── decide.ts
+│   └── test/
+├── compact-turns/
+│   ├── index.ts             # /compact-turns and session hooks
 │   └── test/
 ├── kun-retry/
 │   ├── index.ts
@@ -83,7 +89,7 @@ the implementation. `pi-channels/index.ts` delegates to its named packages.
 │   ├── request-control.ts   # shared helpers; no extension entry
 │   └── request-runtime.ts
 └── pi-channels/
-    ├── index.ts             # Pi discovery entry (manifest: ./index.ts)
+    ├── extension.ts         # explicit loading only; no index.ts or pi.extensions
     ├── packages/core/       # index.ts, runtime.ts, and other runtime modules
     ├── packages/telegram/   # index.ts, adapter.ts, transport.ts, ...
     ├── packages/qqbot/      # index.ts, adapter.ts, gateway.ts, ...
@@ -108,5 +114,6 @@ git clone <this-repo> ~/.pi/agent/extensions
 
 Then declare package extensions in `~/.pi/agent/settings.json` as usual.
 
-`pi-channels` needs no npm install (relative TS imports). Configure
+`pi-channels` needs no npm install (relative TS imports). Load it explicitly with
+`pi -e ~/.pi/agent/extensions/pi-channels/extension.ts`, configure
 `~/.pi/agent/channels.json`, then `/channel-setup` / `/channel-connect`.

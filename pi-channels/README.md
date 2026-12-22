@@ -15,8 +15,29 @@ Adapters: **Telegram** + **QQ Bot** (C2C). Core does not know Bot API types.
 | `@kun/pi-channels` | Pi extension (`/channel-*`) |
 
 Source files and tests live directly in each `packages/<name>/` directory.
-The root `index.ts` forwards to the implementation in `packages/extension/index.ts`;
+The opt-in entry `extension.ts` forwards to the implementation in `packages/extension/index.ts`;
 each subpackage exports its own `./index.ts`.
+
+## Loading (opt-in — nothing loads by default)
+
+Pi discovers `~/.pi/agent/extensions/<dir>/index.ts` and directories whose
+`package.json` declares a `pi.extensions` entry. This extension has **neither**
+on purpose, so a normal `pi` session does not load it: no `channel_attach` tool
+in the prompt, no `/channel-*` commands, no handlers, no tokens spent. The
+opt-in entry is `extension.ts` in this directory.
+
+Enable it when you want it:
+
+```bash
+# one session
+pi -e ~/.pi/agent/extensions/pi-channels/extension.ts
+
+# every session: add the file to settings.json
+# { "extensions": ["~/.pi/agent/extensions/pi-channels/extension.ts"] }
+```
+
+To make it load by default again, rename `extension.ts` to `index.ts` (or add
+`"pi": { "extensions": ["./extension.ts"] }` to `package.json`).
 
 ## Config
 
@@ -102,11 +123,11 @@ DM controls (Telegram + QQ C2C): `/abort` `/stop` `/next` `/continue`
 
 ## Install (local)
 
-Symlink into global extensions (auto-discovered):
+Load explicitly (opt-in) — no symlink into the auto-discovered extensions dir is
+needed when this repo already lives at `~/.pi/agent/extensions/pi-channels`:
 
 ```bash
-ln -sfn /home/xjc/projects/pi-channels/packages/extension \
-  ~/.pi/agent/extensions/pi-channels
+pi -e ~/.pi/agent/extensions/pi-channels/extension.ts
 ```
 
 Remove `npm:@llblab/pi-telegram` from `~/.pi/agent/settings.json` so two pollers
