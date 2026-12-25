@@ -14,6 +14,7 @@ explicitly.
 | `client-mimic/` | dir | Rewrites provider requests and prompts for Codex CLI, Claude Code, and an Antigravity CLI-shaped profile. Ordinary `/mimic` commands save per conversation across reloads and resumes. `/mimic defaults` edits the template for new sessions. |
 | `pi-sleep/` | dir | Agent-callable `sleep({ seconds, message? })`: ends the current run and resumes with a timed wake message; `/sleep status`, `cancel`, and `wake`, with deadline recovery after reload/resume. |
 | `kun-retry/` | dir | Configurable retry: override built-in retry count/backoff, extra HTTP status codes and error patterns, stall watchdog, and `/retry-nl` unlimited mode. |
+| `session-rollover/` | dir | Opt-in `/rollover on`: on the two exact `jcpx-tmp` session-limit 400 errors (100 calls or 250K context) it rotates the remote session identity, compacts first when a limit was actually reached, then continues the current turn. Off by default and after reload. |
 | `session-error-clean/` | dir | Removes persisted error entries and encrypted reasoning signatures (`thinkingSignature`, `\|fc_*`, `msg_*`) from session files with `ctx.switchSession()` live reload, plus outbound Responses `before_provider_request` reasoning compatibility guard (`/clean-errors`). |
 | `pi-bte/` | dir | Task and board tracking, with agent tools and a TUI. |
 | `pi-loop/` | dir | Scheduled prompt loops and one-shot reminders. |
@@ -74,6 +75,9 @@ remain opt-in.
 │   ├── clean.ts
 │   ├── sanitize.ts
 │   └── test/
+├── session-rollover/
+│   ├── index.ts             # /rollover on, off, status; rotate → compact → continue
+│   └── test/
 ├── session-prune/
 │   ├── extension.ts         # explicit loading only; no index.ts or pi.extensions
 │   ├── plan.ts              # selectors and pairing closure
@@ -87,7 +91,8 @@ remain opt-in.
 │   └── test/
 ├── shared/
 │   ├── request-control.ts   # shared helpers; no extension entry
-│   └── request-runtime.ts
+│   ├── request-runtime.ts
+│   └── session-limit.ts     # shared matcher and toggle event for kun-retry
 └── pi-channels/
     ├── extension.ts         # explicit loading only; no index.ts or pi.extensions
     ├── packages/core/       # index.ts, runtime.ts, and other runtime modules

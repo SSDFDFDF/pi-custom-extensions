@@ -300,7 +300,7 @@ All ordinary commands below address the **current session**:
 /mimic use <profile>     select codex | codex-lite | claude-code | antigravity | off
 /mimic ids               show current managed identities (both client families)
 /mimic reset-config      copy the current global template into this session; keep IDs
-/mimic reset-ids         reset current IDs + config to built-ins; refresh npm versions
+/mimic reset-ids [id ...]   reset selected IDs only; preserve config/profile
 /mimic list              list session profiles
 /mimic show [profile]    print resolved session headers + IDs + body flags + prompt mode
 /mimic prompt            show session system-prompt config (both levels)
@@ -327,9 +327,10 @@ Identity commands are session-only; there is no global `reset-ids`.
 pi --mimic codex
 ```
 
-`/mimic status` shows the temporary and saved selections. `/mimic use`,
-`/mimic reset-config`, and `/mimic reset-ids` clear the launch override after
-saving their changes. Reloading or switching sessions also clears it.
+`/mimic status` shows the temporary and saved selections. `/mimic use` and
+`/mimic reset-config` clear the launch override after saving their changes.
+`/mimic reset-ids` preserves the current launch override and saved profile.
+Reloading or switching sessions also clears it.
 
 Current-session mutations require Pi to be **idle with no queued messages**;
 wait for any ongoing configuration/version update too. Updates are serialized
@@ -343,66 +344,51 @@ profiles, versions, prompts, and wrapper settings. It keeps the current outbound
 IDs. This is the explicit way to adopt changed defaults in an existing session;
 `/reload` alone does not do so. The global template and other sessions are unchanged.
 
-### 完整重置当前会话 mimic / Reset current-session identities and configuration
+### Reset selected identities without changing mimic configuration
 
 ```text
-/reload                 # 修改插件代码后加载一次
-/mimic ids              # 查看当前身份
-/mimic reset-ids        # 仅重置当前会话身份、配置，并刷新 npm-backed 客户端版本
-/mimic use codex        # 重置后 active 为 off；重新选择需要的 profile
+/mimic reset-ids                    # rotate all managed IDs; preserve config/profile
+/mimic reset-ids session_id         # rotate only one ID
+/mimic reset-ids turn,device-id     # rotate several selected IDs
 ```
 
-`reset-ids` replaces **client-mimic-managed outbound identities** and the
-**full mimic configuration of the CURRENT Pi conversation only**, using
-**built-in defaults**, not the current global template. Globals and other
-sessions' configs/IDs remain untouched. It does not rewrite UUID strings in the
-transcript. It works even while mimic is off; select a profile afterward to send
-the new identities.
+`reset-ids` changes only the selected client-mimic-managed identities in the
+CURRENT Pi conversation. With no arguments it rotates all managed identities,
+but it does **not** replace the session config, clear the active profile, clear
+custom profiles, refresh versions, or change `--mimic`'s in-memory selection.
+The global template, other sessions, Pi chat history, and Pi's own session UUID
+remain untouched.
 
-- This session's custom profiles, header/body overrides, template vars, prompt
-  settings, and `wrapProviders` list are discarded. The extension restores
-  provider dispatch for wrappers it owns.
-- `enabled` returns to `true`, `active` returns to `off`, and this session's
-  fallback system-prompt mode returns to `neutral`.
-- npm-backed client versions are refreshed from the registry. Antigravity's
-  CLI/build and the Claude bundled Stainless SDK token return to pinned defaults;
-  they are not refreshed from npm. Registry failures are reported, with pinned
-  defaults retained for the failed profiles.
+Supported names (hyphenated aliases are accepted): `all`, `session_id`,
+`thread_id`, `parent_thread_id`, `window_id`, `first_window_id`,
+`previous_window_id`, `window_number`, `turn_id`, `installation_id`,
+`device_id`, and `claude_session_id`. The grouped aliases `window`, `session`,
+`thread`, `turn`, `device`, and `claude` are also accepted. Multiple names may
+be separated by spaces or commas.
 
-- Codex: fresh `session_id` / `thread_id` (equal as a new root), `window_id` /
-  `first_window_id`, `turn_id`, and a **session-local** `installation_id`.
-- Old `parent_thread_id` / `previous_window_id` are cleared, not fabricated;
-  `window_number` restarts at `0`. Resetting a child detaches only that child.
-- Claude: fresh UUIDv4 `session_id` plus a new 64-hex `device_id` (not a UUID).
-- The new IDs are saved together in the current Pi session's identity-store
-  record and reused on reload/resume/restart while that record is retained
-  (the store retains the 200 most recently updated conversations).
-- Headers, `prompt_cache_key`, Codex body identity, and Claude `metadata.user_id`
-  use the reset values. Managed identity values take precedence over existing
-  body fields, identity `templateVars`, and hard-coded managed identity headers,
-  both before and after reset. Explicit `null` header deletions still apply.
-- Claude provider wrappers capture current options once per call. `/mimic off`
-  and a switch to a profile without Claude body helpers restore the provider
-  dispatch for wrappers this extension owns.
-- The cross-extension rewrite service (see below) exposes the same rewrite
-  logic for out-of-band requests such as compaction.
+The managed IDs are saved atomically and reused after reload/resume. For
+example, resetting only `session_id` leaves `thread_id`, window IDs,
+device/installation IDs, Claude's session ID, and the entire mimic config as
+before. Resetting `parent_thread_id` or `previous_window_id` clears that value;
+resetting `window` creates a fresh window chain.
+
+### Identity behavior
+
+`reset-ids` does not rewrite UUID strings in the transcript. Codex headers,
+`prompt_cache_key`, Codex body identity, and Claude `metadata.user_id` use the
+selected new values. Managed identity values continue to take precedence over
+existing body fields and hard-coded managed identity headers. The command works
+even while mimic is off; the new IDs take effect when a profile is active.
+
+- Codex: selected `session_id` / `thread_id`, window-chain values,
+  `turn_id`, and `installation_id` are regenerated as requested.
+- Claude: `claude_session_id` and `device_id` are regenerated as requested.
+- An ID omitted from the command is retained exactly.
+- Resetting a child with `session_id`/`thread_id` selected detaches only values
+  explicitly selected; no other session's mapping is changed.
 
 **不会修改：** 全局 mimic 模板、其他会话的配置/身份、Pi 内部 session UUID、
 会话文件名、聊天历史、全局 installation/device 文件、OAuth/API key 或真实 `account_uuid`。
-Pi's session manager is read-only to extensions; changing its internal UUID
-would require replacing the session rather than just changing client identity.
-The persistence scope is a **Pi conversation**, not an OS terminal/tab. Opening
-the same Pi conversation in another process can restore the same mapping.
-Custom mimic headers are reset with the configuration. Historical response/tool
-IDs and transport-level IDs are outside this command's scope.
-
-Run while idle with no queued messages. A busy session or a lock timeout leaves
-the reset unapplied. Pi saves the new IDs, then replaces the session
-configuration and refreshes versions. A later write or registry failure is
-reported and can leave a partial reset.
-No restart or history clearing is needed after a successful reset. Re-select a
-profile with `/mimic use <profile>`; its changed cache key may cause a gateway
-prompt-cache miss on the next request.
 
 ## Version freshness
 
@@ -429,8 +415,8 @@ Sources: [Codex npm manifest](https://registry.npmjs.org/@openai/codex/0.173.0),
 session's full snapshot**, survive reload/resume/restart, and leave the global
 template and other sessions untouched. Antigravity's CLI-shaped version/build
 values are updated manually after verification. Existing session snapshots keep
-their saved pins. `/mimic reset-ids` applies current built-in pins and refreshes
-the npm-backed CLI versions.
+their saved pins. `/mimic reset-ids` does not update versions or configuration;
+use `/mimic update` when you want to refresh npm-backed versions.
 
 ```text
 /mimic update
@@ -441,8 +427,8 @@ the npm-backed CLI versions.
 The updater commits only fetched version fields into the latest locked config,
 preserving unrelated concurrent edits; it skips a profile whose package/version
 changed during the fetch. Registry failures retain that scope's existing version
-(or the pinned built-in version after `reset-ids`) and report an error. A
-`defaults update` does not refresh already-saved session versions.
+and report an error. A `defaults update` does not refresh already-saved session
+versions.
 
 ## Config
 
@@ -594,7 +580,7 @@ Ordered by likely value. **Do not implement until a gateway or bug forces it.**
   ordinary commands persist session-only settings, explicit `defaults` edits globals
 - Temporary startup flag, one-time fork copies, and restore on reload, resume, or startup
 - `/mimic reset-config` adopts the global template while retaining IDs;
-  `/mimic reset-ids` resets only the current session to built-ins and refreshes npm versions
+  `/mimic reset-ids` rotates selected IDs while preserving the session config
 - `/mimic reset-ids` + `/mimic ids`; atomic session-local overrides for both clients
 - Fresh wrapper options per call; off/profile changes no longer leave stale Claude IDs
 - Ordinary `/new` creates a root instead of accidentally inheriting the previous session

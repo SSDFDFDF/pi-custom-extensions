@@ -41,7 +41,7 @@ function loadHandlers(config: Record<string, unknown>) {
 	};
 }
 
-test("mimic help loads and describes full reset without executing it", async () => {
+test("mimic help loads and describes selective ID reset without executing it", async () => {
 	const { commands, cleanup } = loadHandlers({ active: "off" });
 	try {
 		const notifications: Array<{ text: string; level: string }> = [];
@@ -50,9 +50,9 @@ test("mimic help loads and describes full reset without executing it", async () 
 		});
 		assert.equal(notifications.length, 1);
 		assert.equal(notifications[0].level, "info");
-		assert.match(notifications[0].text, /\/mimic reset-ids\s+reset conversation IDs and mimic config/);
+		assert.match(notifications[0].text, /\/mimic reset-ids \[id \.\.\.\]\s+reset selected conversation IDs only/);
 		assert.match(notifications[0].text, /antigravity/);
-		assert.match(notifications[0].text, /refresh npm-backed client versions/);
+		assert.match(notifications[0].text, /config and profile selection are preserved/);
 	} finally {
 		cleanup();
 	}

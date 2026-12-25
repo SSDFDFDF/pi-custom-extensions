@@ -104,6 +104,8 @@ Reload or restart each host process that loads this extension; files on disk do 
 
 ## How it works
 
+When [`session-rollover`](../session-rollover/) is enabled in this session, it owns the two exact `jcpx-tmp` HTTP 400 session limits (100 calls or 250K context). kun-retry adds no second retry hint and does not count them toward model rotation: the marked message already asks Pi for one native retry, and an unmarked one means session-rollover deliberately stopped. Without the guard, or after `/rollover off` or `/reload`, the normal policy applies.
+
 1. On match (legacy / status / pattern / nl), `message_end` appends  
    `provider returned error` so Pi’s `isRetryableAssistantError` accepts it.
    Empty responses (non-error stopReason, no usable content) are rewritten with
@@ -193,7 +195,7 @@ PI_RETRY_STALL_TIMEOUT_MS=10000 pi
 - Diagnostics retain at most 100 entries in memory and display the latest 20. `/retry trace on` appends `kun-retry-diagnostic` custom entries to the session; these do not enter model context. Persistence is off by default and resets on reload. Raw provider payloads, error text, credentials and headers are excluded; error names and runtime-owned reasons are retained.
 - Context overflow is **not** turned into auto-retry (Pi compaction path).
 - Escape still cancels an in-progress backoff.
-- `nl` mode retries *every* `stopReason: "error"`; use carefully.
+- `nl` mode retries *every* `stopReason: "error"` unless session-rollover owns that error; use carefully.
 - Constant mode ignores `baseDelayMs`; that value only matters when `constantDelayMs` is `0`.
 - Constant interval is clamped to 1 ms – 1 h. Very small values hammer the provider and can make 429s worse.
 - The local constant adapter supplies its own cap. Persisted cap synchronization is a compatibility backup for other/future core calls.

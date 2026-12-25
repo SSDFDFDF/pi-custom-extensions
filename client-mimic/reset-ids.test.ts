@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import clientMimic from "./index.ts";
-import { DEFAULT_CONFIG, DEFAULT_PROFILES } from "./config.ts";
+import { DEFAULT_PROFILES } from "./config.ts";
 import { identityStorePath, loadIdentityStore, uuidV7 } from "./codex-identity.ts";
 import { isUuidV4, isUuidV7 } from "./ids.ts";
 import { loadSessionConfig } from "./session-config.ts";
@@ -91,15 +91,15 @@ function harness(piId = uuidV7(), flag?: string) {
 	};
 }
 
-test("full reset replaces identities/config, refreshes versions, and preserves identities across reload/resume", async () => {
+test("reset IDs preserves the current session config and profile selection", async () => {
 	await isolated(async (dir) => {
 		const h = harness(undefined, "codex");
 		h.start();
 		h.emit("session_compact");
 		const old = h.record();
 		const oldHeaders = h.headers();
-		const oldTurn = h.body().metadata.turn_id;
 		const config = readFileSync(join(dir, "client-mimic.config.json"), "utf8");
+		const beforeConfig = loadSessionConfig(h.piId)!;
 
 		await h.command("reset-ids");
 		const next = h.record();
@@ -121,43 +121,11 @@ test("full reset replaces identities/config, refreshes versions, and preserves i
 
 		const resetConfig = loadSessionConfig(h.piId)!;
 		assert.equal(readFileSync(join(dir, "client-mimic.config.json"), "utf8"), config);
-		assert.equal(resetConfig.enabled, DEFAULT_CONFIG.enabled);
-		assert.equal(resetConfig.active, DEFAULT_CONFIG.active);
-		assert.deepEqual(resetConfig.systemPrompt, DEFAULT_CONFIG.systemPrompt);
-		assert.deepEqual(resetConfig.wrapProviders, DEFAULT_CONFIG.wrapProviders);
-		assert.deepEqual(Object.keys(resetConfig.profiles), Object.keys(DEFAULT_PROFILES));
-		for (const [key, profile] of Object.entries(DEFAULT_PROFILES)) {
-			const version = key === "antigravity" ? profile.version : key === "claude-code" ? "9.9.9" : "0.999.0";
-			assert.deepEqual(resetConfig.profiles[key], { ...profile, version });
-		}
-		assert.deepEqual(h.headers(), {}, "reset clears the startup override and selects off");
-		assert.match(h.notifications.at(-1)!.text, /full reset completed/);
-		await h.command("use codex");
-
-		// No old legacy files created
-		assert.equal(existsSync(join(dir, "client-mimic.device_id")), false);
-		assert.equal(existsSync(join(dir, "client-mimic.installation_id")), false);
-		assert.equal(existsSync(join(dir, "client-mimic.claude-sessions.json")), false);
-		assert.equal(existsSync(join(dir, "client-mimic.identity.json")), false);
-		assert.equal(existsSync(join(dir, "client-mimic.sessions.json")), true);
-
-		const headers = h.headers();
-		const payload = h.body({ prompt_cache_key: h.piId, metadata: {
-			session_id: old.sessionId, thread_id: old.threadId,
-			"x-codex-installation-id": oldHeaders["x-codex-installation-id"],
-			"x-codex-parent-thread-id": "old-parent", previous_window_id: old.windowId, custom: "keep",
-		} });
-		assert.equal(headers["session-id"], next.sessionId);
-		assert.equal(payload.prompt_cache_key, next.sessionId);
-		assert.equal(payload.metadata.session_id, headers["session-id"]);
-		assert.equal(payload.metadata.thread_id, headers["thread-id"]);
-		assert.equal(payload.metadata["x-codex-installation-id"], headers["x-codex-installation-id"]);
-		assert.equal(payload.metadata["x-codex-window-id"], headers["x-codex-window-id"]);
-		assert.equal(payload.metadata["x-codex-parent-thread-id"], undefined);
-		assert.equal(payload.metadata.previous_window_id, undefined);
-		assert.equal(payload.metadata.custom, "keep");
-		assert.ok(isUuidV7(payload.metadata.turn_id));
-		assert.notEqual(payload.metadata.turn_id, oldTurn);
+		assert.deepEqual(resetConfig, beforeConfig, "reset-ids preserves the session snapshot");
+		assert.equal(resetConfig.enabled, true);
+		assert.equal(resetConfig.active, "codex");
+		assert.equal(h.headers()["session-id"], next.sessionId, "the saved profile remains active");
+		assert.match(h.notifications.at(-1)!.text, /configuration and profile selection were preserved/);
 
 		const reloaded = harness(h.piId);
 		reloaded.start("reload");
@@ -184,6 +152,34 @@ test("full reset replaces identities/config, refreshes versions, and preserves i
 		assert.equal(reloaded.record().sessionId, next.sessionId);
 		assert.equal(reloaded.record().previousWindowId, next.windowId);
 		assert.equal(reloaded.record().claudeSessionId, next.claudeSessionId);
+	});
+});
+
+test("reset-ids accepts a field list and changes only the requested IDs", async () => {
+	await isolated(async () => {
+		const h = harness();
+		h.start();
+		const before = h.record();
+		const beforeTurn = h.body().metadata.turn_id;
+		const config = loadSessionConfig(h.piId)!;
+		await h.command("reset-ids session_id");
+		const after = h.record();
+		assert.notEqual(after.sessionId, before.sessionId);
+		assert.equal(after.threadId, before.threadId);
+		assert.equal(after.windowId, before.windowId);
+		assert.equal(after.firstWindowId, before.firstWindowId);
+		assert.equal(after.installationId, before.installationId);
+		assert.equal(after.deviceId, before.deviceId);
+		assert.equal(after.claudeSessionId, before.claudeSessionId);
+		assert.deepEqual(loadSessionConfig(h.piId), config);
+		assert.equal(h.notifications.at(-1)!.level, "info");
+
+		await h.command("reset-ids turn,device-id");
+		const twice = h.record();
+		assert.equal(twice.sessionId, after.sessionId);
+		assert.notEqual(h.body().metadata.turn_id, beforeTurn);
+		assert.notEqual(twice.deviceId, before.deviceId);
+		assert.equal(twice.threadId, before.threadId);
 	});
 });
 
@@ -228,8 +224,9 @@ test("busy, queued, invalid arguments and locked-store resets leave identities u
 			assert.deepEqual(h.record(), before);
 		}
 		h.busy(false);
-		await h.command("reset-ids all");
+		await h.command("reset-ids unknown-id");
 		assert.equal(h.notifications.at(-1)!.level, "error");
+		assert.deepEqual(h.record(), before);
 		const path = identityStorePath();
 		writeFileSync(`${path}.lock`, `${process.pid}\n`);
 		await h.command("reset-ids");
@@ -284,7 +281,7 @@ test("reset works while off and persists a replacement for a native UUIDv4 Claud
 	}, { active: "off" });
 });
 
-test("full reset removes custom Claude profiles/wrapper settings; built-ins use the new identity family", async () => {
+test("reset IDs preserves custom Claude profiles and wrapper settings", async () => {
 	await isolated(async () => {
 		const h = harness();
 		h.start();
@@ -294,31 +291,30 @@ test("full reset removes custom Claude profiles/wrapper settings; built-ins use 
 		await h.command("use custom-claude");
 		assert.equal(h.providers.size, 1);
 		await h.command("reset-ids");
-		assert.equal(h.providers.has("relay"), false, "reset restores the original provider dispatch");
-		assert.deepEqual(h.headers(), {});
+		assert.equal(h.providers.has("relay"), true, "reset keeps the provider wrapper setting");
 		const resetConfig = loadSessionConfig(h.piId)!;
-		assert.deepEqual(resetConfig.wrapProviders, []);
-		assert.equal(resetConfig.profiles["custom-claude"], undefined);
+		assert.deepEqual(resetConfig.wrapProviders, ["relay"]);
+		assert.ok(resetConfig.profiles["custom-claude"]);
+		assert.equal(resetConfig.active, "custom-claude");
+		assert.ok(isUuidV4(h.headers()["X-Claude-Code-Session-Id"]!));
 		await h.command("use custom-claude");
-		assert.equal(h.notifications.at(-1)!.level, "error");
+		assert.equal(h.notifications.at(-1)!.level, "info");
 		await h.command("use claude-code");
-		assert.equal(h.providers.has("relay"), false, "reset removed the wrapper setting");
+		assert.equal(h.providers.has("relay"), true, "the wrapper setting remains after profile changes");
 		const headers = h.headers();
 		assert.ok(isUuidV4(headers["X-Claude-Code-Session-Id"]!));
 		assert.equal(JSON.parse(h.body().metadata.user_id).session_id, headers["X-Claude-Code-Session-Id"]);
 	}, { wrapProviders: ["relay"], profiles: { "custom-claude": DEFAULT_PROFILES["claude-code"] } });
 });
 
-test("full reset clears pinned headers/template vars; reactivated Lite uses fresh cache metadata", async () => {
+test("reset IDs preserves pinned headers/template vars and refreshes only managed values", async () => {
 	await isolated(async () => {
 		const h = harness();
 		h.start();
+		const before = loadSessionConfig(h.piId)!;
 		await h.command("reset-ids");
-		assert.deepEqual(h.headers(), {});
 		const resetConfig = loadSessionConfig(h.piId)!;
-		assert.deepEqual(resetConfig.profiles["codex-lite"].headers, DEFAULT_PROFILES["codex-lite"].headers);
-		assert.deepEqual(resetConfig.profiles["codex-lite"].templateVars, {});
-		await h.command("use codex-lite");
+		assert.deepEqual(resetConfig, before);
 		const headers = h.headers();
 		const body = h.body({ input: [], prompt_cache_key: "old", client_metadata: { session_id: "old" } });
 		assert.equal(headers["session-id"], h.record().sessionId);

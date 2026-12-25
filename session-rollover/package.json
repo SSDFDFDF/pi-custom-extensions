@@ -1,0 +1,30 @@
+{
+  "name": "session-rollover",
+  "version": "0.1.0",
+  "description": "Opt-in /rollover on: on the two exact jcpx-tmp session-limit 400 errors, rotate the remote session identity, compact first when a limit was actually reached, then continue the current turn.",
+  "type": "module",
+  "private": true,
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "gateway",
+    "session",
+    "retry"
+  ],
+  "license": "MIT",
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "check": "tsc --noEmit -p tsconfig.json"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "^1.9.0",
+    "@types/node": "^22.0.0",
+    "jiti": "^2.7.0",
+    "typescript": "^5.9.3"
+  },
+  "pi": {
+    "extensions": [
+      "./index.ts"
+    ]
+  }
+}

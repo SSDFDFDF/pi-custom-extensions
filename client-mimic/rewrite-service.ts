@@ -66,6 +66,20 @@ export interface ClientMimicRewriteService {
 	patchPayload(payload: unknown, model: RewriteModelInfo): PatchOutcome;
 	/** Capture request-local hooks/state; consumers call once before rewriting. */
 	snapshot?(): ClientMimicRewriteService;
+	/**
+	 * Replace this conversation's outbound identity with a fresh, independent root
+	 * (new session/thread/window ids, no parent thread) and persist it. The active
+	 * profile and session configuration stay untouched. Optional: consumers must
+	 * treat its absence as "this client-mimic cannot rotate".
+	 */
+	rotateSessionIdentity?(): RotateOutcome;
+}
+
+export interface RotateOutcome {
+	/** True only when a new identity was persisted and is used by later requests. */
+	rotated: boolean;
+	/** Why nothing was rotated, for diagnostics. */
+	reason?: string;
 }
 
 type GlobalWithService = typeof globalThis & {
@@ -87,6 +101,8 @@ export interface RewriteHooks {
 	applyPayload(payload: unknown): unknown;
 	/** Capture profile/identity state for one request, with its own turn identity. */
 	snapshot?(): RewriteHooks;
+	/** Persist and switch to a fresh independent identity; keeps profile/config. */
+	rotateIdentity?(): RotateOutcome;
 }
 
 /**
@@ -138,6 +154,18 @@ export function createRewriteService(hooks: RewriteHooks): ClientMimicRewriteSer
 		// Snapshot failures propagate so consumers can send an unrewritten request.
 		...(typeof hooks.snapshot === "function"
 			? { snapshot: () => createRewriteService(hooks.snapshot!()) }
+			: {}),
+		// Never exposed through a captured snapshot: rotation must change the live session.
+		...(typeof hooks.rotateIdentity === "function"
+			? {
+				rotateSessionIdentity() {
+					try {
+						return hooks.rotateIdentity!();
+					} catch (err) {
+						return { rotated: false, reason: failure("identity rotation", err) };
+					}
+				},
+			}
 			: {}),
 	};
 }

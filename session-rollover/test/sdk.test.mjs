@@ -1,0 +1,314 @@
+import assert from "node:assert/strict";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { createJiti } from "jiti";
+import { assistant, bounded, deferred, model, offlineSdk } from "../../stream-tail-guard/test/_runtime.mjs";
+import { CALL, CONTEXT, PROVIDER } from "./_errors.mjs";
+
+const { canAbortRequest } = await createJiti(import.meta.url).import("../../shared/request-control.ts");
+const root = fileURLToPath(new URL("../../", import.meta.url));
+const peers = ["kun-retry", "stream-tail-guard", "compact-turns", "client-mimic", "prompt-cache-key"];
+const guard = "session-rollover";
+
+async function until(predicate, label, ms = 3_000) {
+	const deadline = Date.now() + ms;
+	while (!predicate()) {
+		if (Date.now() > deadline) throw new Error(`Timed out: ${label}`);
+		await new Promise((resolve) => setTimeout(resolve, 5));
+	}
+}
+
+// Real SDK session, loader (Jiti module isolation included), hooks, commands, native
+// retry, compaction and shutdown. Only streamSimple is synthetic; offlineSdk blocks
+// fetch, HTTP, TCP and TLS and points HOME/agent dir at a temporary directory.
+async function open(t, sdk, plugins, { eventBus, sameId, holdSummary } = {}) {
+	const agentDir = process.env.PI_CODING_AGENT_DIR;
+	const cwd = process.env.HOME;
+	const errors = [], requests = [], events = [], notices = [], failures = [];
+	const manager = sdk.SessionManager.inMemory(cwd);
+	if (sameId) t.mock.method(manager, "getSessionId", () => sameId);
+	const settingsManager = sdk.SettingsManager.inMemory({
+		packages: [], extensions: [], skills: [], defaultProjectTrust: "never", cacheWarming: "off",
+		compaction: { enabled: true, keepRecentTokens: 1, reserveTokens: 64 },
+		retry: { enabled: true, maxRetries: 2, baseDelayMs: 1, provider: { maxRetries: 0 } },
+	});
+	const loader = new sdk.DefaultResourceLoader({
+		cwd, agentDir, settingsManager, eventBus,
+		noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
+		systemPrompt: "Offline test. No tools.",
+		additionalExtensionPaths: plugins.map((p) => join(root, p, "index.ts")),
+	});
+	await loader.reload();
+	assert.deepEqual(loader.getExtensions().errors, []);
+	assert.deepEqual(loader.getExtensions().extensions.map((e) => e.path.split("/").at(-2)), plugins);
+	const runtime = await sdk.runtime(t);
+	runtime.registerProvider(PROVIDER, {
+		name: "Offline session limit test", api: "openai-responses", baseUrl: model().baseUrl, apiKey: "offline-test",
+		models: ["chat", "alternate"].map((id) => ({ ...model("openai-responses", id), provider: PROVIDER })),
+		streamSimple(requestModel, context, options) {
+			const stream = sdk.compat.createAssistantMessageEventStream();
+			const summary = options.cacheRetention === "none"; // completeSummarization only
+			const failure = summary ? undefined : failures.shift();
+			const request = {
+				summary, control: canAbortRequest(manager, session.agent.signal),
+				headers: options.headers, // ModelRuntime already ran before_provider_headers
+				sessionId: options.sessionId,
+			};
+			requests.push(request);
+			queueMicrotask(async () => {
+				try {
+					request.payload = await options.onPayload?.({ model: requestModel.id, input: [] }, requestModel);
+					await options.onResponse?.({ status: failure ? 400 : 200, headers: {} }, requestModel);
+					stream.push({ type: "start", partial: assistant(requestModel) });
+					if (summary && holdSummary) {
+						holdSummary.resolve();
+						await new Promise((r) => options.signal.addEventListener("abort", r, { once: true }));
+					}
+					if (failure?.started) {
+						failure.started.resolve();
+						if (!options.signal.aborted) await new Promise((r) => options.signal.addEventListener("abort", r, { once: true }));
+					}
+					if (failure) {
+						const reason = options.signal.aborted ? "aborted" : "error";
+						const error = { ...assistant(requestModel, reason), content: [], errorMessage: failure.text };
+						stream.push({ type: "error", reason, error });
+					} else {
+						const message = assistant(requestModel);
+						message.content = [{ type: "text", text: summary ? "offline summary" : "offline answer" }];
+						stream.push({ type: "done", reason: "stop", message });
+					}
+				} catch (err) {
+					errors.push(err);
+					stream.push({ type: "error", reason: "aborted", error: assistant(requestModel, "aborted") });
+				} finally { stream.end(); }
+			});
+			return stream;
+		},
+	});
+	await runtime.refresh({ allowNetwork: false });
+	assert.ok(runtime.getModel(PROVIDER, "alternate"), "test fallback registered");
+	assert.ok(runtime.hasConfiguredAuth(PROVIDER), "test provider configured");
+	const { session } = await sdk.createAgentSession({
+		cwd, agentDir, modelRuntime: runtime, model: runtime.getModel(PROVIDER, "chat"), thinkingLevel: "off",
+		settingsManager, sessionManager: manager, resourceLoader: loader, noTools: "all",
+	});
+	t.after(async () => {
+		try {
+			await bounded(session.abort(), "teardown");
+			await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+		} finally { session.dispose(); }
+		assert.deepEqual(errors, [], "no swallowed extension/transport errors");
+	});
+	session.subscribe((event) => events.push(event));
+	await session.bindExtensions({
+		mode: "tui", onError: (e) => errors.push(e),
+		uiContext: { setStatus() {}, notify: (text, level) => notices.push({ text, level }) },
+	});
+	return {
+		session, manager, requests, events, failures, notices,
+		prompt: (text) => bounded(session.prompt(text), text),
+		fail: (...texts) => failures.push(...texts.map((text) => ({ text }))),
+		turns: () => requests.filter((r) => !r.summary),
+		summaries: () => requests.filter((r) => r.summary),
+		noticesFor: (prefix) => notices.filter((n) => n.text.startsWith(prefix)),
+		retries: () => events.filter((e) => e.type === "auto_retry_start"),
+		answers: () => manager.getEntries().filter((e) => e.message?.role === "assistant").map((e) => e.message),
+		compactions: () => manager.getEntries().filter((e) => e.type === "compaction"),
+	};
+}
+
+test("offline Pi SDK: rotate → compact when reached → continue", async (t) => {
+	const sdk = await offlineSdk(t, import.meta.resolve("@earendil-works/pi-coding-agent"));
+	const config = (name, value) => writeFileSync(join(process.env.PI_CODING_AGENT_DIR, `${name}.config.json`), JSON.stringify(value));
+	config("kun-retry", { enabled: true, nl: true, syncSettings: true, maxRetries: 99, baseDelayMs: 1, stallTimeoutMs: 0, switchAfterErrors: 1 });
+	config("stream-tail-guard", { enabled: true });
+	config("client-mimic", { enabled: true, active: "codex" });
+	// Pi's own compaction goes through the synthetic provider; compact-model would
+	// call the real compat streamSimple.
+	config("compact-model", { enabled: false });
+	config("compact-turns", { globalLimit: null });
+	const orders = [[guard, ...peers], [...peers, guard]];
+
+	for (const plugins of orders) {
+		const at = plugins.indexOf(guard);
+
+		await t.test(`default off: no rotation, nl retry and model rotation unchanged; guard index ${at}`, async (st) => {
+			const p = await open(st, sdk, plugins);
+			await p.prompt("one");
+			await p.prompt(`/retry-models ${PROVIDER}/alternate`);
+			assert.ok(p.notices.some((n) => n.text.includes("model rotation ON")));
+			const status = p.notices.filter((n) => n.text.startsWith("session-rollover:")).at(-1);
+			assert.equal(status, undefined, "status alone must not count as a rotation notice");
+			const first = p.turns()[0].headers["session-id"];
+			p.fail(CALL);
+			await p.prompt("default off");
+			assert.equal(p.retries().length, 1);
+			assert.equal(p.session.model.id, "alternate");
+			assert.match(p.answers().at(-2).errorMessage, /kun-retry-nl/);
+			assert.equal(p.turns().at(-1).headers["session-id"], first, "identity untouched");
+			assert.equal(p.compactions().length, 0);
+			assert.equal(p.noticesFor("session-rollover:").length, 0);
+			assert.ok(p.turns().every((r) => r.control), "request ownership intact");
+			assert.equal(p.manager.getEntries().filter((e) => e.customType === "stream_tail_guard_request").length, 3);
+		});
+
+		await t.test(`call limit below thresholds: rotate + one native retry, no compaction; guard index ${at}`, async (st) => {
+			const p = await open(st, sdk, plugins);
+			await p.prompt("one");
+			await p.prompt(`/retry-models ${PROVIDER}/alternate`);
+			await p.prompt("/rollover on");
+			const before = p.turns()[0];
+			const turnsBefore = p.turns().length;
+			const usersBefore = p.manager.getEntries().filter((e) => e.message?.role === "user").length;
+			p.fail(CALL);
+			await p.prompt("continue the task");
+			assert.equal(p.turns().length, turnsBefore + 2, "exactly one retry");
+			assert.equal(p.retries().length, 1);
+			assert.equal(p.session.model.id, "chat", "no model switch");
+			const after = p.turns().at(-1);
+			assert.notEqual(after.headers["session-id"], before.headers["session-id"]);
+			assert.notEqual(after.headers["thread-id"], before.headers["thread-id"]);
+			assert.notEqual(after.headers["x-codex-window-id"], before.headers["x-codex-window-id"]);
+			assert.ok(!after.headers["x-codex-parent-thread-id"], "independent root, no parent");
+			assert.notEqual(after.payload.prompt_cache_key, before.payload.prompt_cache_key);
+			assert.equal(after.payload.prompt_cache_key, after.headers["session-id"]);
+			assert.equal(after.payload.metadata.session_id, after.headers["session-id"]);
+			// rotateIdentityState mints a complete identity set: only Pi's storage key is kept.
+			assert.notEqual(after.headers["x-codex-installation-id"], before.headers["x-codex-installation-id"]);
+			const failed = p.answers().find((m) => m.errorMessage?.startsWith(CALL));
+			assert.ok(failed, "original gateway error kept");
+			assert.ok(!failed.errorMessage.includes("kun-retry-nl"), "kun-retry left it alone");
+			assert.ok(failed.errorMessage.includes("[session-rollover]"));
+			assert.equal(p.compactions().length, 0);
+			assert.equal(p.summaries().length, 0);
+			assert.equal(p.manager.getEntries().filter((e) => e.message?.role === "user").length, usersBefore + 1, "no follow-up message");
+			assert.equal(p.noticesFor("session-rollover:").filter((n) => /远端会话已更换/.test(n.text)).length, 1);
+			assert.ok(p.turns().every((r) => r.control));
+			assert.equal(p.session.isIdle, true);
+		});
+
+		await t.test(`context limit: rotate before compaction, real summary, then continue; guard index ${at}`, async (st) => {
+			const p = await open(st, sdk, plugins);
+			await p.prompt("one");
+			await p.prompt("/rollover on");
+			const before = p.turns()[0];
+			const turnsBefore = p.turns().length;
+			const usersBefore = p.manager.getEntries().filter((e) => e.message?.role === "user").length;
+			p.fail(CONTEXT);
+			await p.prompt("continue the task");
+			await until(() => p.session.isIdle && p.turns().length === turnsBefore + 2, "compaction and continuation");
+			assert.equal(p.summaries().length, 1, "exactly one summary request");
+			const [summary] = p.summaries();
+			assert.notEqual(summary.headers["session-id"], before.headers["session-id"], "rotated before compaction");
+			assert.notEqual(summary.headers["thread-id"], before.headers["thread-id"]);
+			assert.notEqual(summary.headers["x-codex-window-id"], before.headers["x-codex-window-id"]);
+			assert.notEqual(summary.sessionId, before.sessionId, "summary does not reuse the exhausted routing id");
+			assert.equal(p.compactions().length, 1);
+			assert.match(p.compactions()[0].summary, /offline summary/);
+			assert.equal(p.compactions()[0].fromHook, false, "native compaction, not a fake checkpoint");
+			const continued = p.turns().at(-1);
+			assert.equal(continued.headers["session-id"], summary.headers["session-id"], "same fresh identity after compaction");
+			assert.equal(p.retries().length, 0, "no native retry on the compaction path");
+			assert.equal(p.answers().at(-1).stopReason, "stop");
+			assert.equal(p.manager.getEntries().filter((e) => e.message?.role === "user").length, usersBefore + 2);
+			assert.ok(p.noticesFor("session-rollover:").some((n) => /压缩完成/.test(n.text)));
+			// Only agent-loop requests own the session's request control; a summary is not one.
+			assert.ok(p.turns().every((r) => r.control));
+			assert.ok(p.summaries().every((r) => r.control === false));
+		});
+	}
+
+	await t.test("budget: three rotations per user request, then stop without handing over to nl", async (st) => {
+		const p = await open(st, sdk, [guard, "kun-retry", "client-mimic"]);
+		await p.prompt("/rollover on");
+		p.fail(CALL, CALL, CALL, CALL);
+		await p.prompt("keep failing");
+		assert.equal(p.turns().length, 4, "initial attempt plus three continuations");
+		assert.equal(p.retries().length, 3);
+		assert.equal(new Set(p.turns().map((r) => r.headers["session-id"])).size, 4, "every attempt used a fresh identity");
+		const last = p.answers().at(-1);
+		assert.equal(last.stopReason, "error");
+		assert.equal(last.errorMessage, CALL, "untouched: no nl hint after the budget");
+		assert.ok(p.noticesFor("session-rollover:").some((n) => /停止自动接续/.test(n.text)));
+	});
+
+	await t.test("cancelled compaction stops without a continuation or retry", async (st) => {
+		const holdSummary = deferred();
+		const p = await open(st, sdk, [...peers, guard], { holdSummary });
+		await p.prompt("one");
+		await p.prompt("/rollover on");
+		const calls = p.requests.length;
+		const usersBefore = p.manager.getEntries().filter((e) => e.message?.role === "user").length;
+		p.fail(CONTEXT);
+		await p.prompt("continue the task");
+		await bounded(holdSummary.promise, "summary started");
+		await bounded(p.session.abort(), "cancel compaction");
+		await until(() => p.noticesFor("session-rollover:").some((n) => /压缩未完成/.test(n.text)), "compaction failure");
+		await until(() => p.session.isIdle, "settled");
+		assert.equal(p.requests.length, calls + 2, "failed attempt plus the cancelled summary, nothing after");
+		assert.equal(p.summaries().length, 1);
+		assert.equal(p.compactions().length, 0);
+		assert.equal(p.retries().length, 0);
+		assert.equal(p.manager.getEntries().filter((e) => e.message?.role === "user").length, usersBefore + 1);
+	});
+
+	await t.test("rotation failure (no client-mimic) stops instead of retrying the same session", async (st) => {
+		const p = await open(st, sdk, ["kun-retry", guard]);
+		await p.prompt("/rollover on");
+		p.fail(CALL);
+		await p.prompt("continue the task");
+		assert.equal(p.requests.length, 1);
+		assert.equal(p.retries().length, 0);
+		assert.equal(p.answers().at(-1).errorMessage, CALL);
+		assert.ok(p.noticesFor("session-rollover:").some((n) => n.level === "error" && /client-mimic/.test(n.text)));
+	});
+
+	await t.test("off, reload and shutdown turn the guard off again", async (st) => {
+		const p = await open(st, sdk, [guard, "kun-retry", "client-mimic"]);
+		await p.prompt("/rollover on");
+		await p.prompt("/rollover off");
+		p.fail(CALL);
+		await p.prompt("off");
+		assert.equal(p.retries().length, 1);
+		await p.prompt("/rollover on");
+		await bounded(p.session.reload(), "reload");
+		await p.prompt("/rollover status");
+		assert.match(p.notices.at(-1).text, /已关闭/);
+		p.fail(CALL);
+		await p.prompt("after reload");
+		assert.equal(p.retries().length, 2);
+	});
+
+	await t.test("same id and shared bus: enabling one live session never affects another", async (st) => {
+		const eventBus = sdk.createEventBus();
+		const plugins = ["kun-retry", "client-mimic", guard];
+		const a = await open(st, sdk, plugins, { eventBus });
+		const b = await open(st, sdk, plugins, { eventBus, sameId: a.manager.getSessionId() });
+		await a.prompt("/rollover on");
+		a.fail(CALL);
+		b.fail(CALL);
+		await Promise.all([a.prompt("a"), b.prompt("b")]);
+		assert.deepEqual([a.retries().length, b.retries().length], [1, 1]);
+		assert.equal(a.noticesFor("session-rollover:").filter((n) => /远端会话已更换/.test(n.text)).length, 1);
+		assert.equal(b.noticesFor("session-rollover:").length, 0);
+	});
+
+	await t.test("user cancellation is left alone", async (st) => {
+		const p = await open(st, sdk, [guard, "kun-retry", "stream-tail-guard"]);
+		await p.prompt("/rollover on");
+		const started = deferred();
+		p.failures.push({ started, text: CALL });
+		const pending = p.prompt("hold");
+		await bounded(started.promise, "held request");
+		await bounded(p.session.abort(), "cancel");
+		await pending;
+		assert.equal(p.answers().at(-1).stopReason, "aborted");
+		assert.equal(p.turns().length, 1);
+		assert.equal(p.retries().length, 0);
+		// Only the /rollover on acknowledgement; no rotation, no compaction, no continuation.
+		assert.equal(p.noticesFor("session-rollover:").filter((n) => !/已启用/.test(n.text)).length, 0);
+		assert.equal(p.compactions().length, 0);
+	});
+});

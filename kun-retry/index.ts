@@ -25,6 +25,7 @@ import {
 import { bindRetryHooks, formatDelay, installConstantDelayPatch, parseConstantDelayMs } from "./retry-patch.ts";
 import { beginSoftAbort, installSoftAbortPatch } from "./soft-abort.ts";
 import { bindRequestMiddleware } from "../shared/request-runtime.ts";
+import { isSessionLimitMarked, matchSessionLimit, SESSION_LIMIT_TOGGLE, type SessionLimitToggle } from "../shared/session-limit.ts";
 import { resolveSession } from "./session-registry.ts";
 import { createRetryStatus } from "./status.ts";
 import { createRetryDiagnostics } from "./diagnostics.ts";
@@ -160,6 +161,7 @@ export default function kunRetry(pi: ExtensionAPI) {
 		softAbortWarned: boolean;
 		requestSignal: AbortSignal | undefined;
 		lastIncomingUiAt: number;
+		guardSessionLimits?: boolean;
 	};
 	let runtime: Runtime | undefined;
 	let disposed = false;
@@ -493,6 +495,15 @@ export default function kunRetry(pi: ExtensionAPI) {
 		owner.status.refresh();
 	};
 
+	// The opt-in arrives on the session's event bus before the next failure.
+	// Never wait for another message_end handler to claim an already rewritten error.
+	pi.events?.on(SESSION_LIMIT_TOGGLE, (data) => {
+		const toggle = data as SessionLimitToggle | undefined;
+		if (runtime && toggle?.manager === runtime.manager && typeof toggle?.enabled === "boolean") {
+			runtime.guardSessionLimits = toggle.enabled;
+		}
+	});
+
 	// ── Lifecycle ──────────────────────────────────────────────────────────
 
 	pi.on("session_start", (event, ctx) => {
@@ -591,6 +602,16 @@ export default function kunRetry(pi: ExtensionAPI) {
 		const stalled = owner.watchdog.consumeAbort();
 		owner.watchdog.stop();
 		owner.status.clear();
+		// session-rollover owns these two gateway errors once it is enabled.
+		// - marked: it already rotated the remote identity and asked Pi for one
+		//   native retry, so a second hint or a model switch would fight it;
+		// - unmarked: it deliberately stopped (rotation failed, budget exhausted,
+		//   compaction running), and nl mode must not loop on the same session.
+		if (isSessionLimitMarked(message) || (owner.guardSessionLimits && matchSessionLimit(message))) {
+			errorStreak = 0;
+			record(owner, "message_end_classified", { stopReason: message.stopReason, reason: "session_limit", rewritten: false });
+			return;
+		}
 		const userCancelled = resolveSession(owner.manager)?._agentRunAbortRequested === true;
 		if (userCancelled || (!stalled && message.stopReason === "aborted")) {
 			record(owner, "message_end_classified", { stopReason: message.stopReason, reason: "user_cancel", rewritten: false });

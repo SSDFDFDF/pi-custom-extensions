@@ -129,9 +129,38 @@ export function createInitialIdentityState(piSessionKey = ""): CodexIdentityStat
 	};
 }
 
-/** New root and complete identity set, retaining only Pi's storage key. */
-export function rotateIdentityState(state: CodexIdentityState): CodexIdentityState {
-	return createInitialIdentityState(state.piSessionKey);
+export const IDENTITY_RESET_FIELDS = [
+	"session_id", "thread_id", "parent_thread_id", "window_id", "first_window_id",
+	"previous_window_id", "window_number", "turn_id", "installation_id", "device_id",
+	"claude_session_id",
+] as const;
+
+export type IdentityResetField = typeof IDENTITY_RESET_FIELDS[number];
+
+/**
+ * Create a replacement identity, optionally changing only selected managed
+ * values. The default keeps the historical behavior of rotating the complete
+ * identity set; callers that need to preserve the rest can pass a subset.
+ */
+export function rotateIdentityState(
+	state: CodexIdentityState,
+	fields: readonly IdentityResetField[] = IDENTITY_RESET_FIELDS,
+): CodexIdentityState {
+	const selected = new Set(fields);
+	const fresh = createInitialIdentityState(state.piSessionKey);
+	const next: CodexIdentityState = { ...state };
+	if (selected.has("session_id")) next.sessionId = fresh.sessionId;
+	if (selected.has("thread_id")) next.threadId = fresh.threadId;
+	if (selected.has("parent_thread_id")) delete next.parentThreadId;
+	if (selected.has("window_id")) next.windowId = fresh.windowId;
+	if (selected.has("first_window_id")) next.firstWindowId = fresh.firstWindowId;
+	if (selected.has("previous_window_id")) delete next.previousWindowId;
+	if (selected.has("window_number")) next.windowNumber = fresh.windowNumber;
+	if (selected.has("turn_id")) next.turnId = fresh.turnId;
+	if (selected.has("installation_id")) next.installationId = fresh.installationId;
+	if (selected.has("device_id")) next.deviceId = fresh.deviceId;
+	if (selected.has("claude_session_id")) next.claudeSessionId = fresh.claudeSessionId;
+	return next;
 }
 
 export function resolveCodexIdentityOnSessionStart(

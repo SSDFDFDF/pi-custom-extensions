@@ -84,10 +84,9 @@ function resolveSdk() {
 	}
 	return import.meta.resolve("@earendil-works/pi-coding-agent");
 }
-const SDK_URL = resolveSdk();
 
-function resolveAi(subpath) {
-	const require = createRequire(SDK_URL);
+function resolveAi(sdkUrl, subpath) {
+	const require = createRequire(sdkUrl);
 	for (const base of require.resolve.paths("@earendil-works/pi-ai") ?? []) {
 		const dir = join(base, "@earendil-works/pi-ai");
 		const manifest = join(dir, "package.json");
@@ -100,7 +99,7 @@ function resolveAi(subpath) {
 }
 
 /** Only temporary directories, in-memory credentials, and explicit offline transports. */
-export async function offlineSdk(t) {
+export async function offlineSdk(t, sdkUrl = resolveSdk()) {
 	const root = mkdtempSync(join(tmpdir(), "stream-tail-runtime-"));
 	const names = ["HOME", "PI_CODING_AGENT_DIR", "PI_OFFLINE"];
 	const previous = new Map(names.map((name) => [name, process.env[name]]));
@@ -126,14 +125,14 @@ export async function offlineSdk(t) {
 		rmSync(root, { recursive: true, force: true });
 		assert.equal(networkCalls, 0, "no external network attempts");
 	});
-	const sdk = await import(SDK_URL);
+	const sdk = await import(sdkUrl);
 	// AuthStorage is internal in Pi 1.7; importing its module does not open a file.
-	const { AuthStorage } = await import(new URL("./core/auth-storage.js", SDK_URL));
-	const compat = await import(resolveAi("./compat"));
-	const ai = await import(resolveAi("."));
+	const { AuthStorage } = await import(new URL("./core/auth-storage.js", sdkUrl));
+	const compat = await import(resolveAi(sdkUrl, "./compat"));
+	const ai = await import(resolveAi(sdkUrl, "."));
 	let serial = 0;
 	return {
-		...sdk, compat, ai, root, sdkUrl: SDK_URL,
+		...sdk, compat, ai, root, sdkUrl,
 		async runtime(st, config = {}) {
 			const runtime = await sdk.ModelRuntime.create({
 				credentials: AuthStorage.inMemory(), modelsPath: null,

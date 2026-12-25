@@ -19,7 +19,7 @@
  *   /mimic list            list profiles
  *   /mimic show [profile]  print a profile's resolved headers/body/prompt mode
  *   /mimic reset-config    copy the global template into the current session
- *   /mimic reset-ids       reset conversation identities/config and refresh npm versions
+ *   /mimic reset-ids       reset selected conversation identities, preserving config
  *   /mimic ids             show current identities
  *   /mimic prompt [...]    system-prompt control:
  *                            /mimic prompt                       show config (all levels)
@@ -47,6 +47,7 @@ import {
 	createInitialIdentityState,
 	ensureCodexIdentity,
 	extractSessionIdFromPath,
+	IDENTITY_RESET_FIELDS,
 	loadIdentityStore,
 	persistIdentityState,
 	resolveCodexIdentityOnSessionStart,
@@ -55,6 +56,7 @@ import {
 	uuidV7,
 	type CodexIdentityState,
 	type CodexIdentityStore,
+	type IdentityResetField,
 } from "./codex-identity.ts";
 import { applyCodexResponsesLite } from "./codex-lite.ts";
 import {
@@ -95,6 +97,63 @@ const RESET_TEMPLATE_KEYS = new Set([
 	"session_id", "thread_id", "parent_thread_id", "window_id", "first_window_id",
 	"previous_window_id", "window_number", "turn_id", "installation_id", "uuid", "uuid_v7",
 ]);
+
+const RESET_ID_ALIASES: Record<string, readonly IdentityResetField[]> = {
+	all: IDENTITY_RESET_FIELDS,
+	ids: IDENTITY_RESET_FIELDS,
+	identity: IDENTITY_RESET_FIELDS,
+	session: ["session_id"],
+	session_id: ["session_id"],
+	"session-id": ["session_id"],
+	thread: ["thread_id"],
+	thread_id: ["thread_id"],
+	"thread-id": ["thread_id"],
+	parent: ["parent_thread_id"],
+	parent_thread_id: ["parent_thread_id"],
+	"parent-thread-id": ["parent_thread_id"],
+	window: ["window_id", "first_window_id", "previous_window_id", "window_number"],
+	window_id: ["window_id"],
+	"window-id": ["window_id"],
+	first_window_id: ["first_window_id"],
+	"first-window-id": ["first_window_id"],
+	previous_window_id: ["previous_window_id"],
+	"previous-window-id": ["previous_window_id"],
+	window_number: ["window_number"],
+	"window-number": ["window_number"],
+	turn: ["turn_id"],
+	turn_id: ["turn_id"],
+	"turn-id": ["turn_id"],
+	installation: ["installation_id"],
+	installation_id: ["installation_id"],
+	"installation-id": ["installation_id"],
+	device: ["device_id"],
+	device_id: ["device_id"],
+	"device-id": ["device_id"],
+	claude: ["claude_session_id"],
+	claude_session_id: ["claude_session_id"],
+	"claude-session-id": ["claude_session_id"],
+};
+
+type ResetSelection =
+	| { fields: readonly IdentityResetField[]; label: string }
+	| { error: string };
+
+function parseResetSelection(parts: string[]): ResetSelection {
+	const tokens = parts.flatMap((part) => part.split(",")).map((part) => part.trim().toLowerCase()).filter(Boolean);
+	if (!tokens.length) return { fields: IDENTITY_RESET_FIELDS, label: "all managed IDs" };
+	const selected = new Set<IdentityResetField>();
+	for (const token of tokens) {
+		const fields = RESET_ID_ALIASES[token];
+		if (!fields) {
+			return {
+				error: `Unknown ID "${token}". Choose from: ${Object.keys(RESET_ID_ALIASES).join(", ")}`,
+			};
+		}
+		for (const field of fields) selected.add(field);
+	}
+	const fields = IDENTITY_RESET_FIELDS.filter((field) => selected.has(field));
+	return { fields, label: fields.join(", ") };
+}
 
 export default function clientMimic(pi: ExtensionAPI) {
 	pi.registerFlag(FLAG, {
@@ -411,6 +470,23 @@ export default function clientMimic(pi: ExtensionAPI) {
 		applyHeaders,
 		applyPayload,
 		snapshot: snapshotRewrite,
+		// Same identity set as /mimic reset-ids, without touching profile/config or
+		// npm versions, and usable while the failed turn is still unwinding.
+		rotateIdentity: () => {
+			if (!sessionKey || identity.piSessionKey !== sessionKey) {
+				return { rotated: false, reason: "session not initialized; run /reload" };
+			}
+			const next = rotateIdentityState(identity);
+			const staged: CodexIdentityStore = { byPiSession: {} };
+			persistIdentityState(staged, next);
+			// Persist first: a lock timeout must leave the live identity untouched.
+			saveIdentityStore(staged, undefined, { onlyKey: sessionKey, strict: true });
+			identity = next;
+			persistIdentityState(identityStore, next);
+			// Drop any snapshot captured before the rotation.
+			requestRewrite = undefined;
+			return { rotated: true };
+		},
 	});
 
 	// Both hooks use the same captured profile and identity. Compaction and
@@ -468,6 +544,7 @@ export default function clientMimic(pi: ExtensionAPI) {
 			if (parts.length <= 1) values = subs;
 			else if (parts[0] === "use" || parts[0] === "show") values = [...profiles, "off"].map((p) => `${parts[0]} ${p}`);
 			else if (parts[0] === "update") values = ["all", ...profiles].map((p) => `update ${p}`);
+			else if (parts[0] === "reset-ids") values = ["all", ...IDENTITY_RESET_FIELDS].map((p) => `reset-ids ${p}`);
 			else if (parts[0] === "prompt" && parts.length <= 2) values = ["off", "neutral", ...profiles].map((p) => `prompt ${p}`);
 			else if (parts[0] === "prompt" && profiles.includes(parts[1])) values = ["inherit", "off", "neutral", "file"].map((m) => `prompt ${parts[1]} ${m}`);
 			else return null;
@@ -490,7 +567,8 @@ export default function clientMimic(pi: ExtensionAPI) {
 					"/mimic on | off          session master switch",
 					"/mimic use <profile>     activate codex | codex-lite | claude-code | antigravity | off in this session",
 					"/mimic ids               show current session/thread/window/device IDs",
-					"/mimic reset-ids         reset conversation IDs and mimic config to built-ins; refresh npm-backed client versions (session only)",
+					"/mimic reset-ids [id ...]  reset selected conversation IDs only; config and profile selection are preserved",
+					"  IDs: all | session_id | thread_id | parent_thread_id | window_id | first_window_id | previous_window_id | window_number | turn_id | installation_id | device_id | claude_session_id",
 					"/mimic reset-config      copy global defaults into this session; keep identities",
 					"/mimic show [profile]    print resolved session headers + body flags",
 					"/mimic prompt            show session prompt settings",
@@ -564,8 +642,12 @@ export default function clientMimic(pi: ExtensionAPI) {
 					return;
 				}
 				if (sub === "reset-ids") {
-					if (restJoined) { ctx.ui.notify("Usage: /mimic reset-ids (current conversation only)", "error"); return; }
-					const next = rotateIdentityState(identity);
+					const selection = parseResetSelection(rest);
+					if ("error" in selection) {
+						ctx.ui.notify(`Usage: /mimic reset-ids [id ...]\n${selection.error}`, "error");
+						return;
+					}
+					const next = rotateIdentityState(identity, selection.fields);
 					const staged: CodexIdentityStore = { byPiSession: {} };
 					persistIdentityState(staged, next);
 					try {
@@ -575,27 +657,22 @@ export default function clientMimic(pi: ExtensionAPI) {
 							saveIdentityStore(staged, undefined, { onlyKey: key, strict: true });
 							identity = next;
 							persistIdentityState(identityStore, next);
-							return DEFAULT_CONFIG;
+							// The empty patch deliberately preserves this session's complete
+							// mimic configuration, including active profile and version pins.
+							return {};
 						});
 					} catch (err) {
-						const stage = identity === next ? "identities reset, but session configuration reset failed" : "IDs unchanged; could not save reset";
+						const stage = identity === next ? "identities reset, but the session configuration save failed" : "IDs unchanged; could not save reset";
 						ctx.ui.notify(`client-mimic: ${stage}: ${err instanceof Error ? err.message : String(err)}`, "error");
 						return;
 					}
-					launchProfile = undefined;
-					updated();
-					const resetIds = identitySummary(next);
-					const results = await updateVersions(selected, "all", ctx.signal);
-					if (results.some((r) => r.changed)) save((latest) => applyVersionUpdates(latest, results));
 					updated();
 					ctx.ui.notify([
-						"client-mimic: full reset completed for the current conversation only.",
-						"Session config restored to built-ins (active=off); select a profile with /mimic use <profile>.",
-						"Latest npm-backed client versions:", formatUpdateResults(results),
-						"Antigravity CLI/build and bundled Stainless SDK tokens retain pinned defaults, not npm updates.",
+						`client-mimic: reset ${selection.label} for the current conversation only.`,
+						"Current session mimic configuration and profile selection were preserved.",
 						"Global defaults, other sessions' configurations/identities, and Pi chat history are unchanged.",
-						resetIds,
-					].join("\n"), results.some((r) => r.error) ? "warning" : "info");
+						identitySummary(next),
+					].join("\n"), "info");
 					return;
 				}
 				if (["on", "off", "enable", "disable"].includes(sub)) {

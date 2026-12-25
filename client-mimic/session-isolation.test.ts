@@ -197,14 +197,15 @@ test("turn and compaction snapshots keep matching headers and body while session
 	});
 });
 
-test("full reset changes only A's identities/config/versions, not B or the global template", async () => {
+test("reset IDs changes only A's identities, not its config, B, or the global template", async () => {
 	await isolated(async () => {
 		const a = instance(); a.start(); await a.command("use codex");
+		const aConfig = a.config();
 		const b = instance(); b.start(); await b.command("use claude-code");
 		const bConfig = b.config(); const bHeaders = b.headers(); const defaults = loadConfig();
 		await a.command("reset-ids");
-		assert.equal(a.config().active, "off");
-		assert.equal(a.config().profiles.codex.version, "9.9.9");
+		assert.deepEqual(a.config(), aConfig);
+		assert.equal(a.headers()["session-id"] !== undefined, true);
 		assert.deepEqual(b.config(), bConfig);
 		assert.deepEqual(b.headers(), bHeaders);
 		assert.deepEqual(loadConfig(), defaults);
