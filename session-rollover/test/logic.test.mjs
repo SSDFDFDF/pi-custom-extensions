@@ -6,11 +6,16 @@ import { beforeEach, test } from "node:test";
 import { createJiti } from "jiti";
 import { CALL, CONTEXT, PROVIDER, ROUND } from "./_errors.mjs";
 
+const registry = Symbol.for("pi.client-mimic.rewrite-service-registry");
 let configPath;
 beforeEach((t) => {
+	const previousRegistry = globalThis[registry];
+	globalThis[registry] = new Map();
 	const previousDir = process.env.PI_CODING_AGENT_DIR;
 	const dir = mkdtempSync(join(tmpdir(), "rollover-test-"));
 	t.after(() => {
+		if (previousRegistry === undefined) delete globalThis[registry];
+		else globalThis[registry] = previousRegistry;
 		if (previousDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
 		else process.env.PI_CODING_AGENT_DIR = previousDir;
 		rmSync(dir, { recursive: true, force: true });
@@ -95,6 +100,20 @@ test("reject other limits, wrong markers, malformed JSON and non-errors", () => 
 	}
 });
 
+test("a rejected outer envelope cannot expose a nested body to the scanner", () => {
+	const flat = JSON.parse(ROUND.slice(ROUND.indexOf("{")));
+	const envelope = { error: flat };
+	for (const invalid of [
+		JSON.stringify([envelope]), JSON.stringify([null, envelope]),
+		JSON.stringify(envelope).slice(0, -1),
+		JSON.stringify({ type: "server_error", sample: flat }).slice(0, -1),
+		`{"sample":${JSON.stringify(flat)},}`,
+		...[42, false, [], {}].map(code => JSON.stringify({ error: { ...flat, code } })),
+	]) {
+		assert.equal(shared.matchSessionLimit(failure(`429: ${invalid}`)), undefined, invalid);
+	}
+});
+
 test("any provider and any endpoint shape is recognized", () => {
 	const limit = "当前会话已达 100 轮上限，请新开会话继续（前面已完成对话不受影响）";
 	const flat = JSON.stringify({ code: "invalid_request_error", message: limit, type: "invalid_request_error" });
@@ -162,34 +181,38 @@ test("marks are per object, never text", () => {
 	assert.equal(shared.isSessionLimitMarked(CALL), false);
 });
 
-function harness({ rotate = { rotated: true }, tokens = 10_000, compact } = {}) {
+function harness({ id = "pi-session", rotate = { rotated: true }, tokens = 10_000, compact } = {}) {
 	const hooks = new Map();
 	const toggles = [];
 	const notices = [];
 	const sent = [];
+	const aborted = [];
 	let command;
 	const ctx = {
-		sessionManager: { getSessionId: () => "pi-session" },
+		sessionManager: { getSessionId: () => id },
 		hasUI: true,
 		ui: { notify: (text, level) => notices.push({ text, level }) },
 		getContextUsage: () => ({ tokens, contextWindow: 272_000, percent: 1 }),
-		abort() {},
+		abort() { aborted.push(true); },
 		compact,
 	};
 	rollover({
+		getSettings: () => ({ retry: { enabled: true } }),
 		on: (name, handler) => hooks.set(name, handler),
 		events: { emit: (_, data) => toggles.push(data) },
 		registerCommand: (name, options) => { assert.equal(name, "rollover"); command = options.handler; },
 		sendUserMessage: (content, options) => sent.push({ content, options }),
 	});
 	if (rotate) {
-		globalThis[Symbol.for("pi.client-mimic.rewrite-service-registry")] = new Map([["pi-session", {
+		globalThis[registry].set(id, {
 			version: 1,
+			activeProfile: () => "test",
+			ownsSession: manager => manager === ctx.sessionManager,
 			rotateSessionIdentity: () => rotate,
-		}]]);
+		});
 	}
 	return {
-		hooks, toggles, notices, sent, ctx,
+		hooks, toggles, notices, sent, ctx, aborted,
 		command: (args) => command(args, ctx),
 		end: (message, patch = {}) => hooks.get("message_end")({ message }, { ...ctx, ...patch }),
 	};
@@ -222,10 +245,10 @@ test("global commands persist only the switch, keep other fields and take preced
 	assert.equal(h.notices.at(-1).level, "warning");
 	await h.command("global status");
 	assert.match(h.notices.at(-1).text, /成功调用 1\/17/);
-	assert.deepEqual(h.toggles.map(t => t.enabled), [true]);
+	assert.deepEqual(h.toggles.map(t => [t.enabled, t.globalEnabled]), [[true, false], [true, true]]);
 	await h.command("global off");
 	assert.deepEqual(JSON.parse(readFileSync(configPath)), { ...fields, globalEnabled: false });
-	assert.deepEqual(h.toggles.map(t => t.enabled), [true, false]);
+	assert.deepEqual(h.toggles.map(t => [t.enabled, t.globalEnabled]), [[true, false], [true, true], [false, false]]);
 	await h.command("on");
 	assert.match(h.notices.at(-1).text, /已启用（仅当前会话）/);
 });
@@ -234,7 +257,7 @@ test("a headless agent starts enabled, keeps its own budget and picks up an exte
 	const main = harness();
 	main.hooks.get("session_start")({}, main.ctx);
 	await main.command("global on");
-	const child = harness();
+	const child = harness({ id: "child" });
 	child.ctx.hasUI = false;
 	child.hooks.get("session_start")({ reason: "fork" }, child.ctx);
 	assert.deepEqual(child.toggles.map(t => t.enabled), [true]);
@@ -271,7 +294,7 @@ test("disabled, re-enabled and shut down agents ignore stale compaction callback
 	for (const action of ["other agent disables", "off then on", "shutdown"]) {
 		await main.command("global on");
 		let pending;
-		const child = harness({ compact: callbacks => { pending = callbacks; } });
+		const child = harness({ id: "child", compact: callbacks => { pending = callbacks; } });
 		child.hooks.get("session_start")({}, child.ctx);
 		child.end(failure(CONTEXT));
 		if (action === "other agent disables") await main.command("global off");
@@ -377,6 +400,7 @@ test("a rejected rotation, a failed compaction and an exhausted budget all stop 
 	assert.match(rejected.notices.at(-1).text, /lock timeout/);
 	assert.equal(rejected.notices.at(-1).level, "error");
 	assert.deepEqual(rejected.sent, []);
+	assert.equal(rejected.aborted.length, 1);
 
 	const failed = harness({ tokens: 250_000, compact: (options) => options.onError(new Error("Compaction cancelled")) });
 	failed.hooks.get("session_start")({}, failed.ctx);
@@ -391,6 +415,7 @@ test("a rejected rotation, a failed compaction and an exhausted budget all stop 
 	for (let i = 0; i < 3; i++) assert.ok(exhausted.end(failure(CALL)).message);
 	assert.equal(exhausted.end(failure(CALL)), undefined);
 	assert.match(exhausted.notices.at(-1).text, /停止自动接续/);
+	assert.equal(exhausted.aborted.length, 1);
 });
 
 test("a new user request resets the budget; extension-sent continuations do not", async () => {
@@ -416,14 +441,15 @@ test("user cancellation and an in-flight compaction are ignored", async () => {
 });
 
 test("missing, incompatible or failing client-mimic services stop instead of retrying", async () => {
-	const registry = Symbol.for("pi.client-mimic.rewrite-service-registry");
+	const old = { version: 1, activeProfile: () => "test", rotateSessionIdentity: () => { throw new Error("must not call"); } };
 	for (const [setup, expected] of [
+		[() => { globalThis[registry].set("pi-session", old); }, /版本过旧/],
 		[() => { delete globalThis[registry]; }, /未安装/],
 		[() => { globalThis[registry] = "not a map"; }, /注册表不可用/],
 		[() => { globalThis[registry] = new Map([["pi-session", { version: 2 }]]); }, /版本不兼容/],
 		[() => { globalThis[registry] = new Map([["pi-session", { version: 1 }]]); }, /版本过旧/],
 		[() => { globalThis[registry] = new Map([["other", { version: 1, rotateSessionIdentity: () => ({ rotated: true }) }]]); }, /版本不兼容/],
-		[() => { globalThis[registry] = new Map([["pi-session", { version: 1, rotateSessionIdentity: () => { throw new Error("disk full"); } }]]); }, /disk full/],
+		[() => { globalThis[registry] = new Map([["pi-session", { version: 1, activeProfile: () => "test", ownsSession: () => true, rotateSessionIdentity: () => { throw new Error("disk full"); } }]]); }, /disk full/],
 	]) {
 		const h = harness({ rotate: null });
 		setup();
@@ -431,7 +457,7 @@ test("missing, incompatible or failing client-mimic services stop instead of ret
 		await h.command("on");
 		assert.equal(h.end(failure(CALL)), undefined);
 		assert.match(h.notices.at(-1).text, expected);
+		assert.equal(h.aborted.length, 1);
 		assert.deepEqual(h.sent, []);
 	}
-	delete globalThis[registry];
 });

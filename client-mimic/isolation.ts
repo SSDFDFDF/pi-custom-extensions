@@ -34,6 +34,7 @@ export const SESSION_LIMIT_TOGGLE = "session-rollover:toggle:v1";
 export interface SessionLimitToggle {
 	manager: object;
 	enabled: boolean;
+	globalEnabled: boolean;
 }
 
 export const ROLLOVER_CONFIG_FILE = "session-rollover.config.json";
@@ -54,7 +55,8 @@ export function rolloverGloballyEnabled(): boolean {
 }
 
 /**
- * Track which session managers currently run with session-rollover enabled.
+ * Track global opt-in only. A local (or legacy, unscoped) toggle must not
+ * permanently alter an inherited conversation.
  * Subscribed once per extension instance, before any session starts, so a toggle
  * emitted by another extension's `session_start` is never missed. Hosts without
  * an event bus simply rely on the persisted switch.
@@ -67,7 +69,7 @@ export function createIsolationToggleTracker(
 	subscribe?.(SESSION_LIMIT_TOGGLE, (data) => {
 		const toggle = data as SessionLimitToggle | undefined;
 		if (!toggle?.manager || typeof toggle.manager !== "object") return;
-		if (toggle.enabled === true) {
+		if (toggle.enabled === true && toggle.globalEnabled === true) {
 			enabled.add(toggle.manager);
 			onEnabled(toggle.manager);
 		} else {

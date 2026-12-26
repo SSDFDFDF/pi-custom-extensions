@@ -25,6 +25,8 @@ export const SESSION_LIMIT_TOGGLE = "session-rollover:toggle:v1";
 export interface SessionLimitToggle {
 	manager: object;
 	enabled: boolean;
+	/** Local retry handling does not imply global identity isolation. */
+	globalEnabled: boolean;
 }
 
 const INVALID_REQUEST = "invalid_request_error";
@@ -80,28 +82,27 @@ function isArrayElement(text: string, from: number): boolean {
 }
 
 /**
- * First parseable JSON object in a provider failure string. Pi formats failures
- * differently per API — `<label> API error (<status>): <body>`, `<status>: <body>`,
- * or a body the SDK already folded into the message — so no prefix shape is
- * assumed and each `{` is tried until one yields a complete object. Bounded, so a
- * pathological message cannot cost more than a few parses.
+ * Allow transport labels and simple placeholders such as {retry}. Once a
+ * candidate body starts, never reinterpret its children as top-level errors,
+ * even if the outer object is truncated or otherwise invalid.
  */
 function extractErrorBody(text: string): unknown {
 	let from = text.indexOf("{");
 	for (let attempts = 0; from !== -1 && attempts < 8; attempts++) {
-		if (!isArrayElement(text, from)) {
-			const end = endOfJsonObject(text.slice(from));
-			if (end !== undefined) {
-				try {
-					return JSON.parse(text.slice(from, from + end));
-				} catch {
-					/* Not an object boundary; try the next brace. */
-				}
-			}
+		if (isArrayElement(text, from)) return;
+		const end = endOfJsonObject(text.slice(from));
+		if (end === undefined) return;
+		const candidate = text.slice(from, from + end);
+		if (/^\{[\w.-]+\}$/u.test(candidate)) {
+			from = text.indexOf("{", from + end);
+			continue;
 		}
-		from = text.indexOf("{", from + 1);
+		try {
+			return JSON.parse(candidate);
+		} catch {
+			return;
+		}
 	}
-	return undefined;
 }
 
 /**
@@ -124,7 +125,7 @@ function readInvalidRequestMessage(body: unknown): string | undefined {
 	if (nested && typeof nested === "object" && !Array.isArray(nested)) {
 		const inner = nested as Record<string, unknown>;
 		if (inner.type !== INVALID_REQUEST || typeof inner.message !== "string") return undefined;
-		if (typeof inner.code === "string" && inner.code !== INVALID_REQUEST) return undefined;
+		if (inner.code != null && inner.code !== INVALID_REQUEST) return undefined;
 		return inner.message;
 	}
 	return undefined;

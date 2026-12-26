@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { readFileSync, writeFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { createJiti } from "jiti";
@@ -23,7 +23,7 @@ async function until(predicate, label, ms = 3_000) {
 // Real SDK session, loader (Jiti module isolation included), hooks, commands, native
 // retry, compaction and shutdown. Only streamSimple is synthetic; offlineSdk blocks
 // fetch, HTTP, TCP and TLS and points HOME/agent dir at a temporary directory.
-async function open(t, sdk, plugins, { eventBus, sameId, holdSummary } = {}) {
+async function open(t, sdk, plugins, { eventBus, sameId, holdSummary, retry } = {}) {
 	const agentDir = process.env.PI_CODING_AGENT_DIR;
 	const cwd = process.env.HOME;
 	const errors = [], requests = [], events = [], notices = [], failures = [];
@@ -32,7 +32,7 @@ async function open(t, sdk, plugins, { eventBus, sameId, holdSummary } = {}) {
 	const settingsManager = sdk.SettingsManager.inMemory({
 		packages: [], extensions: [], skills: [], defaultProjectTrust: "never", cacheWarming: "off",
 		compaction: { enabled: true, keepRecentTokens: 1, reserveTokens: 64 },
-		retry: { enabled: true, maxRetries: 2, baseDelayMs: 1, provider: { maxRetries: 0 } },
+		retry: { enabled: true, maxRetries: 2, baseDelayMs: 1, provider: { maxRetries: 0 }, ...retry },
 	});
 	const loader = new sdk.DefaultResourceLoader({
 		cwd, agentDir, settingsManager, eventBus,
@@ -42,7 +42,7 @@ async function open(t, sdk, plugins, { eventBus, sameId, holdSummary } = {}) {
 	});
 	await loader.reload();
 	assert.deepEqual(loader.getExtensions().errors, []);
-	assert.deepEqual(loader.getExtensions().extensions.map((e) => e.path.split("/").at(-2)), plugins);
+	assert.deepEqual(loader.getExtensions().extensions.map((e) => basename(dirname(e.path))), plugins);
 	const runtime = await sdk.runtime(t);
 	runtime.registerProvider(PROVIDER, {
 		name: "Offline session limit test", api: "openai-responses", baseUrl: model().baseUrl, apiKey: "offline-test",
@@ -60,7 +60,7 @@ async function open(t, sdk, plugins, { eventBus, sameId, holdSummary } = {}) {
 			queueMicrotask(async () => {
 				try {
 					request.payload = await options.onPayload?.({ model: requestModel.id, input: [] }, requestModel);
-					await options.onResponse?.({ status: failure ? 400 : 200, headers: {} }, requestModel);
+					await options.onResponse?.({ status: failure ? failure.status ?? 400 : 200, headers: {} }, requestModel);
 					stream.push({ type: "start", partial: assistant(requestModel) });
 					if (summary && holdSummary) {
 						holdSummary.resolve();
@@ -110,6 +110,7 @@ async function open(t, sdk, plugins, { eventBus, sameId, holdSummary } = {}) {
 		session, manager, requests, events, failures, notices,
 		prompt: (text) => bounded(session.prompt(text), text),
 		fail: (...texts) => failures.push(...texts.map((text) => ({ text }))),
+		record: () => JSON.parse(readFileSync(join(agentDir, "client-mimic.sessions.json"), "utf8")).byPiSession[manager.getSessionId()],
 		turns: () => requests.filter((r) => !r.summary),
 		summaries: () => requests.filter((r) => r.summary),
 		noticesFor: (prefix) => notices.filter((n) => n.text.startsWith(prefix)),
@@ -120,6 +121,9 @@ async function open(t, sdk, plugins, { eventBus, sameId, holdSummary } = {}) {
 }
 
 test("offline Pi SDK: rotate → compact when reached → continue", async (t) => {
+	const stall = process.env.PI_RETRY_STALL_TIMEOUT_MS;
+	delete process.env.PI_RETRY_STALL_TIMEOUT_MS;
+	t.after(() => { if (stall !== undefined) process.env.PI_RETRY_STALL_TIMEOUT_MS = stall; });
 	const sdk = await offlineSdk(t, import.meta.resolve("@earendil-works/pi-coding-agent"));
 	const config = (name, value) => writeFileSync(join(process.env.PI_CODING_AGENT_DIR, `${name}.config.json`), JSON.stringify(value));
 	config("kun-retry", { enabled: true, nl: true, syncSettings: true, maxRetries: 99, baseDelayMs: 1, stallTimeoutMs: 0, switchAfterErrors: 1 });
@@ -321,6 +325,69 @@ test("offline Pi SDK: rotate → compact when reached → continue", async (t) =
 		assert.ok(p.noticesFor("session-rollover:").some((n) => /停止自动接续/.test(n.text)));
 	});
 
+	const throttled = { status: 429, text: CALL.replace("(400)", "(429)") };
+	for (const plugins of [[guard], [guard, "kun-retry"], ["kun-retry", guard]]) {
+		await t.test(`429 without a service is terminal: ${plugins.join(", ")}`, async (st) => {
+			const p = await open(st, sdk, plugins);
+			await p.prompt("/rollover on");
+			p.failures.push(throttled);
+			await p.prompt("no service");
+			assert.equal(p.requests.length, 1);
+			assert.equal(p.retries().length, 0);
+			assert.equal(p.answers().at(-1).errorMessage, throttled.text);
+			assert.equal(p.answers().at(-1).stopReason, "error");
+			await p.prompt("a new user request still works");
+			assert.equal(p.answers().at(-1).stopReason, "stop");
+		});
+	}
+
+	await t.test("429 after the configured budget cannot restart native retry", async (st) => {
+		config(guard, { maxContinuations: 1 });
+		st.after(() => config(guard, {}));
+		const p = await open(st, sdk, ["kun-retry", guard, "client-mimic"]);
+		await p.prompt("/rollover on");
+		p.fail(CALL);
+		p.failures.push(throttled);
+		await p.prompt("limited budget");
+		assert.equal(p.requests.length, 2);
+		assert.equal(p.retries().length, 1);
+		assert.equal(p.answers().at(-1).errorMessage, throttled.text);
+	});
+
+	for (const retry of [{ enabled: false }, { maxRetries: 0 }]) {
+		await t.test(`native retry unavailable: ${JSON.stringify(retry)}`, async (st) => {
+			const p = await open(st, sdk, [guard, "client-mimic"], { retry });
+			await p.prompt("/rollover on");
+			const before = p.record();
+			p.fail(CALL);
+			await p.prompt("do not retry");
+			assert.equal(p.requests.length, 1);
+			assert.equal(p.answers().at(-1).errorMessage, CALL);
+			assert.deepEqual(p.record(), before);
+			assert.match(p.noticesFor("session-rollover:").at(-1).text, /原生重试.*停止/);
+		});
+	}
+
+	for (const profile of [{}, { enabled: false, active: "codex" }]) {
+		await t.test(`inactive mimic: ${JSON.stringify(profile)}`, async (st) => {
+			config("client-mimic", profile);
+			st.after(() => config("client-mimic", { enabled: true, active: "codex" }));
+			const p = await open(st, sdk, ["client-mimic", guard, "kun-retry"]);
+			await p.prompt("/rollover on");
+			const before = p.record();
+			for (const failure of [throttled, { text: CONTEXT }]) {
+				p.failures.push(failure);
+				await p.prompt("inactive");
+				assert.equal(p.answers().at(-1).errorMessage, failure.text);
+				assert.deepEqual(p.record(), before);
+				assert.match(p.noticesFor("session-rollover:").at(-1).text, /未启用.*停止/);
+			}
+			assert.equal(p.requests.length, 2);
+			assert.equal(p.retries().length, 0);
+			assert.equal(p.summaries().length, 0);
+		});
+	}
+
 	await t.test("cancelled compaction stops without a continuation or retry", async (st) => {
 		const holdSummary = deferred();
 		const p = await open(st, sdk, [...peers, guard], { holdSummary });
@@ -374,11 +441,18 @@ test("offline Pi SDK: rotate → compact when reached → continue", async (t) =
 		const a = await open(st, sdk, plugins, { eventBus });
 		const b = await open(st, sdk, plugins, { eventBus, sameId: a.manager.getSessionId() });
 		await a.prompt("/rollover on");
-		a.fail(CALL);
+		const before = a.record();
+		a.failures.push(throttled);
 		b.fail(CALL);
 		await Promise.all([a.prompt("a"), b.prompt("b")]);
-		assert.deepEqual([a.retries().length, b.retries().length], [1, 1]);
-		assert.equal(a.noticesFor("session-rollover:").filter((n) => /远端会话已更换/.test(n.text)).length, 1);
+		assert.deepEqual([a.retries().length, b.retries().length], [0, 1]);
+		assert.equal(a.answers().at(-1).errorMessage, throttled.text);
+		assert.match(a.noticesFor("session-rollover:").at(-1).text, /实例.*停止/);
+		assert.deepEqual(a.record(), before);
+		for (const request of [...a.turns(), ...b.turns()]) {
+			assert.equal(request.headers["session-id"], before.sessionId);
+			assert.equal(request.headers["thread-id"], before.threadId);
+		}
 		assert.equal(b.noticesFor("session-rollover:").length, 0);
 	});
 

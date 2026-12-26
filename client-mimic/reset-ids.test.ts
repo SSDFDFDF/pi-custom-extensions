@@ -224,9 +224,11 @@ test("busy, queued, invalid arguments and locked-store resets leave identities u
 			assert.deepEqual(h.record(), before);
 		}
 		h.busy(false);
-		await h.command("reset-ids unknown-id");
-		assert.equal(h.notifications.at(-1)!.level, "error");
-		assert.deepEqual(h.record(), before);
+		for (const args of ["unknown-id", ",", ", ,", "device,,turn", "device,", "constructor", "__proto__"]) {
+			await h.command(`reset-ids ${args}`);
+			assert.equal(h.notifications.at(-1)!.level, "error", args);
+			assert.deepEqual(h.record(), before, args);
+		}
 		const path = identityStorePath();
 		writeFileSync(`${path}.lock`, `${process.pid}\n`);
 		await h.command("reset-ids");

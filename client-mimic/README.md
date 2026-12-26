@@ -209,7 +209,8 @@ Behavior details:
 - Turning the switch off never re-attaches anything. An independent root stays
   independent.
 - Only the **global** switch enables this. `/rollover on` in one conversation is
-  session-scoped and does not affect other conversations' identities.
+  session-scoped. Switching it on does not detach an inherited identity, even
+  in the current conversation.
 - With the switch off, missing, or malformed, the historical parent inheritance
   above applies unchanged.
 

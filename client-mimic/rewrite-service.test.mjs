@@ -67,6 +67,23 @@ test("未启用 profile → skip 原因透出，headers 不变", () => {
 	assert.deepEqual(patch.payload, { x: 1 });
 });
 
+test("mutations reject inactive profiles, missing ownership and mismatched managers", () => {
+	const manager = {};
+	let calls = 0;
+	const rotateIdentity = () => { calls++; return { rotated: true }; };
+	const legacy = createRewriteService(hooks({ rotateIdentity }));
+	assert.equal(legacy.rotateSessionIdentity, undefined);
+	const service = createRewriteService(hooks({
+		ownsSession: current => current === manager,
+		activeProfile: () => null,
+		rotateIdentity,
+	}));
+	assert.match(service.rotateSessionIdentity({}).reason, /owner mismatch/);
+	assert.match(service.rotateSessionIdentity().reason, /owner mismatch/);
+	assert.deepEqual(service.rotateSessionIdentity(manager), { rotated: false, reason: "active=off" });
+	assert.equal(calls, 0);
+});
+
 test("启用时改写 headers / payload，并按顺序执行", () => {
 	const h = hooks();
 	const service = createRewriteService(h);

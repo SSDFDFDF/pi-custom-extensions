@@ -135,20 +135,26 @@ interface RotateOutcome {
  * Resolved structurally through the published registry, so client-mimic may be
  * absent, disabled, reloaded, or loaded in any order.
  */
-function rotateRemoteIdentity(piSessionId: string): RotateOutcome {
+function rotateRemoteIdentity(manager: ExtensionContext["sessionManager"]): RotateOutcome {
 	try {
 		const holder = globalThis as Record<symbol, unknown>;
 		if (!(REGISTRY_KEY in holder)) return { rotated: false, reason: "client-mimic 未安装或未发布服务" };
 		const registry = holder[REGISTRY_KEY];
 		if (!(registry instanceof Map)) return { rotated: false, reason: "client-mimic 服务注册表不可用" };
-		const service = registry.get(piSessionId) as
-			| { version?: unknown; rotateSessionIdentity?: () => RotateOutcome }
-			| undefined;
+		const service = registry.get(manager.getSessionId()) as {
+			version?: unknown;
+			activeProfile?: () => string | null;
+			ownsSession?: (owner: object) => boolean;
+			rotateSessionIdentity?: (owner: object) => RotateOutcome;
+		} | undefined;
 		if (!service || service.version !== SERVICE_VERSION) return { rotated: false, reason: "client-mimic 服务版本不兼容" };
-		if (typeof service.rotateSessionIdentity !== "function") {
-			return { rotated: false, reason: "client-mimic 版本过旧，不支持轮换会话标识（请 /reload）" };
+		if (typeof service.rotateSessionIdentity !== "function" || typeof service.ownsSession !== "function"
+			|| typeof service.activeProfile !== "function") {
+			return { rotated: false, reason: "client-mimic 版本过旧，无法核实会话归属（请 /reload）" };
 		}
-		const outcome = service.rotateSessionIdentity();
+		if (!service.ownsSession(manager)) return { rotated: false, reason: "client-mimic 服务不属于当前会话实例" };
+		if (!service.activeProfile()) return { rotated: false, reason: "client-mimic 未启用有效的 profile" };
+		const outcome = service.rotateSessionIdentity(manager);
 		if (!outcome?.rotated) return { rotated: false, reason: outcome?.reason ?? "轮换未生效" };
 		return { rotated: true };
 	} catch (error) {
@@ -175,17 +181,14 @@ export default function sessionRollover(pi: ExtensionAPI): void {
 	function setMode(manager: object, mode: SessionState["mode"]): SessionState {
 		const previous = states.get(manager);
 		const enabled = mode !== "off";
-		const wasEnabled = !!previous && previous.mode !== "off";
-		if (previous && enabled === wasEnabled) {
-			// Switching from local to global must not reset a running turn's budget.
-			previous.mode = mode;
-			return previous;
-		}
-		// Replacing the state also invalidates callbacks from an earlier activation.
-		const state = { mode, calls: 0, continuations: 0, compacting: false };
+		if (previous?.mode === mode) return previous;
+		// A scope change must reach subscribers without resetting an active budget.
+		const state = previous && enabled && previous.mode !== "off"
+			? previous : { mode, calls: 0, continuations: 0, compacting: false };
+		state.mode = mode;
 		states.set(manager, state);
-		if (enabled !== wasEnabled) {
-			pi.events.emit(SESSION_LIMIT_TOGGLE, { manager, enabled } satisfies SessionLimitToggle);
+		if (previous || enabled) {
+			pi.events.emit(SESSION_LIMIT_TOGGLE, { manager, enabled, globalEnabled: mode === "global" } satisfies SessionLimitToggle);
 		}
 		return state;
 	}
@@ -203,6 +206,13 @@ export default function sessionRollover(pi: ExtensionAPI): void {
 		} catch {
 			/* A stale UI must never interrupt recovery. */
 		}
+	}
+
+	// Returning the unmodified error alone still permits Pi to retry a 429/5xx.
+	// Abort the current run only, before auto-retry, without editing the transcript.
+	function stop(ctx: ExtensionContext, reason: string, level: "warning" | "error" = "warning"): void {
+		ctx.abort();
+		notify(ctx, `${reason}，已停止自动接续。`, level);
 	}
 
 	function contextTokens(ctx: ExtensionContext): number | null {
@@ -256,27 +266,30 @@ export default function sessionRollover(pi: ExtensionAPI): void {
 		const limit = matchSessionLimit(message);
 		if (!limit) return undefined;
 		if (state.continuations >= cfg.maxContinuations) {
-			notify(ctx, `已连续 ${state.continuations} 次更换远端会话仍收到上限错误，停止自动接续。`, "warning");
-			return undefined;
+			return stop(ctx, `已连续 ${state.continuations} 次更换远端会话仍收到上限错误`);
 		}
 
-		// Rotate before anything else, so compaction and the next request both use
-		// the fresh identity instead of merging into the exhausted remote session.
-		const rotation = rotateRemoteIdentity(manager.getSessionId());
-		if (!rotation.rotated) {
-			notify(ctx, `无法更换远端会话标识：${rotation.reason}。已停止自动接续。`, "error");
-			return undefined;
-		}
-		state.continuations += 1;
 		const callsBeforeRotation = state.calls;
-		state.calls = 0;
-
 		const tokens = contextTokens(ctx);
-		// Only the exact call-limit message keeps a threshold check. For every other recognized
-		// limit the gateway already declared this session unusable, so compaction is never skipped.
 		const reached = limit !== "call-limit"
 			|| callsBeforeRotation >= cfg.callLimit
 			|| (tokens !== null && tokens >= cfg.compactAtTokens);
+		if (!reached) {
+			let retry;
+			try {
+				retry = pi.getSettings().retry;
+			} catch {
+				return stop(ctx, "无法读取 Pi 原生重试设置", "error");
+			}
+			if (retry?.enabled === false || (retry?.maxRetries !== undefined && retry.maxRetries < 1)) {
+				return stop(ctx, "Pi 原生重试已关闭或重试次数为零");
+			}
+		}
+
+		const rotation = rotateRemoteIdentity(manager);
+		if (!rotation.rotated) return stop(ctx, `无法更换远端会话标识：${rotation.reason}`, "error");
+		state.continuations += 1;
+		state.calls = 0;
 		const detail = `${LIMIT_LABEL[limit]}；第 ${state.continuations} 次；切换前成功调用 ${callsBeforeRotation} 次，上下文 ${tokens ?? "未知"} tokens`;
 
 		if (!reached) {
@@ -285,7 +298,7 @@ export default function sessionRollover(pi: ExtensionAPI): void {
 			const next = { ...message, errorMessage: withRetryHint(String(message.errorMessage ?? "")) };
 			// Pi copies the replacement into the original object; mark both.
 			markSessionLimit(message, next);
-			notify(ctx, `远端会话已更换（${detail}），继续当前任务。`);
+			notify(ctx, `远端会话已更换（${detail}），已请求 Pi 原生重试，是否执行取决于剩余重试预算。`);
 			return { message: next };
 		}
 

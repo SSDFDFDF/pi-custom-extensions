@@ -143,17 +143,17 @@ type ResetSelection =
 	| { error: string };
 
 function parseResetSelection(parts: string[]): ResetSelection {
-	const tokens = parts.flatMap((part) => part.split(",")).map((part) => part.trim().toLowerCase()).filter(Boolean);
-	if (!tokens.length) return { fields: IDENTITY_RESET_FIELDS, label: "all managed IDs" };
+	if (!parts.length) return { fields: IDENTITY_RESET_FIELDS, label: "all managed IDs" };
+	const tokens = parts.join(" ").toLowerCase().split(/\s*,\s*|\s+/);
+	if (tokens.includes("")) return { error: "Expected an ID between separators." };
 	const selected = new Set<IdentityResetField>();
 	for (const token of tokens) {
-		const fields = RESET_ID_ALIASES[token];
-		if (!fields) {
+		if (!Object.hasOwn(RESET_ID_ALIASES, token)) {
 			return {
 				error: `Unknown ID "${token}". Choose from: ${Object.keys(RESET_ID_ALIASES).join(", ")}`,
 			};
 		}
-		for (const field of fields) selected.add(field);
+		for (const field of RESET_ID_ALIASES[token]) selected.add(field);
 	}
 	const fields = IDENTITY_RESET_FIELDS.filter((field) => selected.has(field));
 	return { fields, label: fields.join(", ") };
@@ -530,6 +530,7 @@ export default function clientMimic(pi: ExtensionAPI) {
 		applyHeaders,
 		applyPayload,
 		snapshot: snapshotRewrite,
+		ownsSession: (manager) => manager === activeManager && !!sessionKey && identity.piSessionKey === sessionKey,
 		// Same identity set as /mimic reset-ids, without touching profile/config or
 		// npm versions, and usable while the failed turn is still unwinding.
 		rotateIdentity: () => {

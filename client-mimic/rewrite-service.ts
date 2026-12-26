@@ -72,7 +72,9 @@ export interface ClientMimicRewriteService {
 	 * profile and session configuration stay untouched. Optional: consumers must
 	 * treat its absence as "this client-mimic cannot rotate".
 	 */
-	rotateSessionIdentity?(): RotateOutcome;
+	rotateSessionIdentity?(manager: object): RotateOutcome;
+	/** Exact live owner; a session id may be open in more than one SDK instance. */
+	ownsSession?(manager: object): boolean;
 }
 
 export interface RotateOutcome {
@@ -101,6 +103,7 @@ export interface RewriteHooks {
 	applyPayload(payload: unknown): unknown;
 	/** Capture profile/identity state for one request, with its own turn identity. */
 	snapshot?(): RewriteHooks;
+	ownsSession?(manager: object): boolean;
 	/** Persist and switch to a fresh independent identity; keeps profile/config. */
 	rotateIdentity?(): RotateOutcome;
 }
@@ -127,6 +130,7 @@ export function createRewriteService(hooks: RewriteHooks): ClientMimicRewriteSer
 	const failure = (step: string, err: unknown): string =>
 		`${step} failed: ${err instanceof Error ? err.message : String(err)}`;
 
+	const { ownsSession, rotateIdentity } = hooks;
 	return {
 		version: REWRITE_SERVICE_VERSION,
 		activeProfile: profileOf,
@@ -156,11 +160,14 @@ export function createRewriteService(hooks: RewriteHooks): ClientMimicRewriteSer
 			? { snapshot: () => createRewriteService(hooks.snapshot!()) }
 			: {}),
 		// Never exposed through a captured snapshot: rotation must change the live session.
-		...(typeof hooks.rotateIdentity === "function"
+		...(typeof rotateIdentity === "function" && typeof ownsSession === "function"
 			? {
-				rotateSessionIdentity() {
+				ownsSession,
+				rotateSessionIdentity(manager: object) {
 					try {
-						return hooks.rotateIdentity!();
+						if (!manager || !ownsSession(manager)) return { rotated: false, reason: "session owner mismatch" };
+						if (!profileOf()) return { rotated: false, reason: skipped() };
+						return rotateIdentity();
 					} catch (err) {
 						return { rotated: false, reason: failure("identity rotation", err) };
 					}

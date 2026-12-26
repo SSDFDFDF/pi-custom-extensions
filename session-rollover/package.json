@@ -1,7 +1,7 @@
 {
   "name": "session-rollover",
   "version": "0.1.0",
-  "description": "Opt-in /rollover on or /rollover global on: handle known jcpx-tmp session limits: rotate the remote session identity, compact, then continue the current turn.",
+  "description": "Opt-in /rollover on or /rollover global on: handle recognized session limits from any provider or endpoint: rotate the remote session identity, compact, then continue the current turn.",
   "type": "module",
   "private": true,
   "keywords": [

@@ -8,7 +8,7 @@
  * bus event.
  */
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -47,13 +47,11 @@ test("the local copy of the toggle channel matches the shared contract", async (
 	// channel name. The specifier is computed so a standalone checkout still type
 	// checks; skipped when the shared module is absent.
 	const specifier = "../shared/session-limit.ts";
-	let shared: { SESSION_LIMIT_TOGGLE?: unknown };
-	try {
-		shared = await import(specifier);
-	} catch {
+	if (!existsSync(new URL(specifier, import.meta.url))) {
 		t.skip("../shared/session-limit.ts is not available");
 		return;
 	}
+	const shared = await import(specifier);
 	assert.equal(SESSION_LIMIT_TOGGLE, shared.SESSION_LIMIT_TOGGLE);
 });
 
@@ -90,8 +88,8 @@ function harness(id = uuidV7()) {
 			parent = parentPath;
 			handlers.get("session_start")!({ reason }, ctx);
 		},
-		toggle(enabled: boolean) {
-			bus.get(SESSION_LIMIT_TOGGLE)?.forEach((handler) => handler({ manager, enabled }));
+		toggle(enabled: boolean, globalEnabled = enabled) {
+			bus.get(SESSION_LIMIT_TOGGLE)?.forEach((handler) => handler({ manager, enabled, globalEnabled }));
 		},
 		headers() {
 			const headers: Record<string, string | null> = {};
@@ -177,6 +175,9 @@ test("turning the switch on detaches a live inherited conversation without touch
 		const before = child.headers()["session-id"];
 		assert.equal(before, root.record().sessionId);
 
+		child.toggle(true, false);
+		assert.equal(child.record().sessionId, before, "a session-only switch cannot detach its own manager");
+		assert.equal(child.headers()["session-id"], before);
 		child.toggle(true);
 		const detached = child.record();
 		assert.notEqual(detached.sessionId, root.record().sessionId);
@@ -212,7 +213,7 @@ test("a session-only switch from another session never detaches this conversatio
 		child.start("fork", `/tmp/${root.id}.jsonl`);
 		const before = child.record();
 		// session-rollover keys its toggle by sessionManager object.
-		root.toggle(true);
+		root.toggle(true, false);
 		assert.deepEqual(withoutTimestamp(child.record()), withoutTimestamp(before), "only the manager that was toggled may detach");
 	});
 });
