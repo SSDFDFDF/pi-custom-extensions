@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import http from "node:http";
 import https from "node:https";
 import net from "node:net";
 import tls from "node:tls";
-import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { createJiti } from "./_jiti.mjs";
 
 export const PROVIDER = "request-runtime-offline";
 export const CONTEXT = { messages: [{ role: "user", content: "offline request", timestamp: 1 }] };
@@ -71,9 +71,11 @@ export function unitSession(runtime, manager = { getSessionId: () => "same-id" }
 	};
 }
 
-// Resolve before the test changes HOME. A parent node_modules may contain an
-// older SDK than the running harness (1.0.4 vs 1.7.0 in the development image).
+// Prefer this package's SDK. An ancestor node_modules may contain an older SDK than the host.
 function resolveSdk() {
+	if (existsSync(new URL("../node_modules/@earendil-works/pi-coding-agent/package.json", import.meta.url))) {
+		return import.meta.resolve("@earendil-works/pi-coding-agent");
+	}
 	for (const base of [
 		`${process.env.HOME}/.local/lib/node_modules/@agegr/pi-web/node_modules`,
 		`${process.env.HOME}/.local/lib/node_modules`,
@@ -85,17 +87,9 @@ function resolveSdk() {
 	return import.meta.resolve("@earendil-works/pi-coding-agent");
 }
 
-function resolveAi(sdkUrl, subpath) {
-	const require = createRequire(sdkUrl);
-	for (const base of require.resolve.paths("@earendil-works/pi-ai") ?? []) {
-		const dir = join(base, "@earendil-works/pi-ai");
-		const manifest = join(dir, "package.json");
-		if (!existsSync(manifest)) continue;
-		const pkg = JSON.parse(readFileSync(manifest, "utf8"));
-		const entry = pkg.exports[subpath];
-		return pathToFileURL(join(dir, typeof entry === "string" ? entry : entry.import)).href;
-	}
-	throw new Error(`Cannot resolve SDK pi-ai ${subpath}`);
+// Resolve import-only exports against the selected SDK, including symlinked installations.
+export function sdkResolver(sdkUrl = resolveSdk()) {
+	return createJiti(sdkUrl, { fsCache: false }).esmResolve;
 }
 
 /** Only temporary directories, in-memory credentials, and explicit offline transports. */
@@ -128,8 +122,9 @@ export async function offlineSdk(t, sdkUrl = resolveSdk()) {
 	const sdk = await import(sdkUrl);
 	// AuthStorage is internal in Pi 1.7; importing its module does not open a file.
 	const { AuthStorage } = await import(new URL("./core/auth-storage.js", sdkUrl));
-	const compat = await import(resolveAi(sdkUrl, "./compat"));
-	const ai = await import(resolveAi(sdkUrl, "."));
+	const resolve = sdkResolver(sdkUrl);
+	const compat = await import(resolve("@earendil-works/pi-ai/compat"));
+	const ai = await import(resolve("@earendil-works/pi-ai"));
 	let serial = 0;
 	return {
 		...sdk, compat, ai, root, sdkUrl,

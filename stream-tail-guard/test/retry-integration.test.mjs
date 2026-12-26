@@ -1,20 +1,13 @@
 /** Real SDK + Chat Completions adapter, both extension orders; only HTTP bytes are synthetic. */
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
-import { createRequire } from "node:module";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import { test } from "node:test";
+import { createJiti } from "./_jiti.mjs";
 import { bounded, deferred, offlineSdk, PROVIDER } from "./_runtime.mjs";
 import { sse } from "./_sse.mjs";
 
-// Resolve jiti before offlineSdk replaces HOME. Every local TS import, including
-// kun-retry's transitive imports, goes through jiti on non-TypeScript Node builds.
-const jitiCandidates = [
-	join(process.env.HOME ?? "", ".local/lib/node_modules/@agegr/pi-web/node_modules/jiti/lib/jiti.mjs"),
-	join(process.env.HOME ?? "", ".local/lib/node_modules/@earendil-works/pi-coding-agent/node_modules/jiti/lib/jiti.mjs"),
-];
-const JITI_URL = jitiCandidates.find(existsSync);
 const encoder = new TextEncoder();
 const chat = (delta, finish_reason = null) => sse(null, {
 	id: "chat_joint", object: "chat.completion.chunk", model: "chat",
@@ -61,9 +54,7 @@ test("stream-tail-guard + kun-retry: real offline SDK in both load orders", { ti
 		else process.env.PI_RETRY_STALL_TIMEOUT_MS = previousTimeout;
 	});
 	const sdk = await offlineSdk(t);
-	const { createJiti } = await import(JITI_URL ? pathToFileURL(JITI_URL).href : "jiti");
 	// Both factories MUST patch the same SDK prototype used to construct sessions.
-	// Ambient node_modules may contain an older SDK than the actual Pi host.
 	const jiti = createJiti(import.meta.url, {
 		alias: { "@earendil-works/pi-coding-agent": fileURLToPath(sdk.sdkUrl) },
 		nativeModules: ["@earendil-works/pi-coding-agent"],
@@ -75,8 +66,7 @@ test("stream-tail-guard + kun-retry: real offline SDK in both load orders", { ti
 	const { canSoftAbort } = await load("../../kun-retry/soft-abort.ts");
 	const { resolveSession, forgetSession } = await load("../../kun-retry/session-registry.ts");
 	const { canAbortRequest } = await load("../../shared/request-control.ts");
-	const sdkRequire = createRequire(sdk.sdkUrl);
-	const { Type } = await import(pathToFileURL(sdkRequire.resolve("typebox")).href);
+	const { Type } = await import(jiti.esmResolve("typebox", sdk.sdkUrl));
 	const originalSessionAbort = sdk.AgentSession.prototype.abort;
 	let fixtureNumber = 0;
 	const orderResults = [];

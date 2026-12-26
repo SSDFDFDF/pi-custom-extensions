@@ -83,17 +83,10 @@ longer used, read, or migrated.
 
 ```bash
 cd ~/.pi/agent/extensions/client-mimic
-npm test               # *.test.ts unit + hook integration tests; Node with TS stripping
-npm run check          # syntax checks; also requires TS stripping support
-npm run test:service   # rewrite-service contract tests via jiti
-```
-
-For Node without `--experimental-strip-types`, use a resolvable installation of
-`jiti` with its register loader instead (no package/config changes required):
-
-```bash
-node --import jiti/register --test *.test.ts
-npm run test:service
+npm install            # include dev dependencies; no native TS stripping required
+npm test               # unit, hook integration and rewrite-service tests via jiti
+npm run check          # syntax check all top-level TypeScript files
+npm run test:service   # rewrite-service contract tests only
 ```
 
 ## Session isolation

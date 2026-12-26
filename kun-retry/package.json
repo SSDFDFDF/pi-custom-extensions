@@ -7,8 +7,12 @@
   "keywords": ["pi-package", "pi-extension", "retry"],
   "license": "MIT",
   "scripts": {
-    "test": "node --experimental-strip-types --test test/*.test.mjs",
-    "check": "node --experimental-strip-types --check index.ts && node --experimental-strip-types --check config.ts && node --experimental-strip-types --check match.ts && node --experimental-strip-types --check retry-patch.ts && node --experimental-strip-types --check settings-bridge.ts && node --experimental-strip-types --check soft-abort.ts && node --experimental-strip-types --check model-rotation.ts && node --experimental-strip-types --check session-registry.ts && node --experimental-strip-types --check status.ts && node --experimental-strip-types --check watchdog.ts && node --experimental-strip-types --check diagnostics.ts"
+    "test": "node --import ../tools/test-ts.mjs --test test/*.test.mjs",
+    "check": "node ../tools/test-ts.mjs *.ts ../shared/*.ts"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "1.9.1",
+    "esbuild": "0.28.2"
   },
   "pi": {
     "extensions": ["./index.ts"]

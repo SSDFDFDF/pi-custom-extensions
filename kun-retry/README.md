@@ -32,7 +32,7 @@ Remove the old package:
 cd ~/.pi/agent/npm && npm uninstall @narumitw/pi-retry
 ```
 
-Keep the sibling `../shared/` directory alongside this extension: its request runtime and control modules are shared with stream-tail-guard. Kun-retry enables its own request binding and works without stream-tail-guard loaded.
+Keep the sibling `../shared/` directory alongside this extension: it supplies the request runtime and control modules shared with stream-tail-guard, and the session-limit rules shared with session-rollover. Kun-retry enables its own request binding and works without stream-tail-guard loaded.
 
 Restart once when upgrading from an implementation that patched run cancellation. Legacy soft-abort globals and wrappers are not migrated. Subsequent reloads of this version are supported.
 
@@ -178,7 +178,7 @@ npm run check
 tsc -p tsconfig.json
 ```
 
-Use a Node build supporting `--experimental-strip-types` (validated with Node 22.23.1). The suite covers identity/owner isolation, stale UI exceptions, shutdown/reload, native budgets and large-exponent constant delays. Request-control tests verify parent preservation, child cancellation, fresh retry signals, simultaneous sessions, overlapping-request refusal, user-cancel races and token-owned cleanup. Complete SDK tests use only a local synthetic provider and temporary configuration/auth/session files; they verify recovery omission in both live and reopened session projections without network calls, and assert that watchdog retries never invoke `agent.abort()`.
+Install the dev dependencies and keep `../tools/test-ts.mjs` for tests and syntax checks. The loader uses esbuild and Node module hooks (validated on Node 22.22.1 without built-in TypeScript support). The suite covers identity/owner isolation, stale UI exceptions, shutdown/reload, native budgets and large-exponent constant delays. Request-control tests verify parent preservation, child cancellation, fresh retry signals, simultaneous sessions, overlapping-request refusal, user-cancel races and token-owned cleanup. Complete SDK tests use only a local synthetic provider and temporary configuration/auth/session files; they verify recovery omission in both live and reopened session projections without network calls, and assert that watchdog retries never invoke `agent.abort()`.
 
 Real HTTP/provider decoding, OAuth and compaction integrations are not simulated by these tests. The `_bindExtensionCore` discovery hook, `ModelRuntime.streamSimple` routing contract and `_prepareRetry` adapter remain SDK dependencies; rerun tests after Pi upgrades. An unavailable request adapter leaves the stalled stream untouched, while ordinary core retry remains available.
 

@@ -1,21 +1,14 @@
 /** Real adapters + real AgentLoop: transport closure must never authorize unsafe tools. */
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
-import { homedir } from "node:os";
-import { join } from "node:path";
-import { pathToFileURL } from "node:url";
 import { test } from "node:test";
 import { loadTs } from "./_jiti.mjs";
+import { sdkResolver } from "./_runtime.mjs";
 import { source, sse, within } from "./_sse.mjs";
 
-const hostRoot = join(homedir(), ".local/lib/node_modules/@agegr/pi-web/node_modules/@earendil-works");
-const fromHost = (name, file, fallback) => {
-	const path = join(hostRoot, name, "dist", file);
-	return import(existsSync(path) ? pathToFileURL(path).href : fallback);
-};
+const resolve = sdkResolver();
 const [compat, { runAgentLoop }] = await Promise.all([
-	fromHost("pi-ai", "compat.js", "@earendil-works/pi-ai/compat"),
-	fromHost("pi-agent-core", "agent-loop.js", "@earendil-works/pi-agent-core"),
+	import(resolve("@earendil-works/pi-ai/compat")),
+	import(resolve("@earendil-works/pi-agent-core")),
 ]);
 const { createGuardedFetch } = await loadTs("../fetch-guard.ts");
 const adapters = {

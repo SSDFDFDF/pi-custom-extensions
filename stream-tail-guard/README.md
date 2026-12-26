@@ -125,4 +125,4 @@ npm run check
 
 测试覆盖字节切块/CRLF/UTF-8、协议准入、超限退回、取消/错误/观测回调、尾部等待与背压；真实四协议适配器与工具执行；真实 ModelRuntime / AgentSession 的认证、provider 包装、混合 API、多会话、重载和卸载；与 kun-retry 的两种装载顺序。
 
-所有回归使用合成数据及临时配置，provider 网络由本地流或 loopback HTTP 替代。Node 的 TypeScript 支持不足时由 `_jiti.mjs` 使用宿主附带的 jiti 加载源码。严格类型检查使用 `tsconfig.json` 和本机 SDK 类型链接。
+所有回归使用合成数据及临时配置，provider 网络由本地流或 loopback HTTP 替代。验证前请安装开发依赖并保留 `../tools/test-ts.mjs`。测试优先使用本包的 jiti 和 SDK，`npm run check` 使用 esbuild 做语法检查，无需 Node 内置 TypeScript 支持。严格类型检查使用 `tsconfig.json` 和本机 SDK 类型链接。
