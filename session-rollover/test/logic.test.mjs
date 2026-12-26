@@ -68,21 +68,80 @@ test("recognize the body even when another extension already appended a retry hi
 	assert.equal(shared.matchSessionLimit(failure(`${CONTEXT}\n\n{"code":"server_error"}`)), "context-limit");
 });
 
-test("reject other limits, quoted fragments, incorrect status or type, malformed JSON, and non-errors", () => {
+test("reject other limits, wrong markers, malformed JSON and non-errors", () => {
 	for (const error of [
 		CALL.replace("100", "1000"), CONTEXT.replace("250K", "250M"), CALL.replace("请新开", "请稍后重试或新开"),
-		ROUND.replace("100 轮", "101 轮"), ROUND.replace("400", "429"), ROUND.replace("当前会话", "其他会话"),
-		CONTEXT.replace("400", "429"), CALL.replace("400", "500"), CALL.replace(PROVIDER, "other"),
+		ROUND.replace("100 轮", "101 轮"), ROUND.replace("当前会话", "其他会话"),
 		CALL.replace('"message"', '"detail"'), CALL.replace('"code"', '"other"'),
 		CALL.replace('"type":"invalid_request_error"', '"type":"server_error"'),
 		CALL.replace('"code":"invalid_request_error"', '"code":"server_error"'),
-		CALL.slice(0, -1), CALL.replace("}", ""), `Quoted: ${CALL}`,
+		// Only one of the two flat markers present is not this gateway's shape.
+		CALL.replace('"code":"invalid_request_error",', ""),
+		// A different body's message is never read out of an unrelated error envelope.
+		`${PROVIDER} API error (400): {"code":"server_error","message":"当前会话已达 100 轮上限，请新开会话继续","type":"server_error"}`,
+		`${PROVIDER} API error (400): {"error":{"type":"server_error","message":"当前会话已达 100 轮上限，请新开会话继续"}}`,
+		CALL.slice(0, -1), CALL.replace("}", ""),
 		`${PROVIDER} API error (400): null`, `${PROVIDER} API error (400): {"code":"invalid_request_error"`,
+		// An array-wrapped envelope is a different payload, not this gateway's body.
+		`${PROVIDER} API error (400): [${JSON.stringify({ code: "invalid_request_error", message: "当前会话已达 100 轮上限，请新开会话继续", type: "invalid_request_error" })}]`,
+		// A nested envelope with an explicit foreign code is another failure class.
+		`${PROVIDER} API error (400): {"error":{"type":"invalid_request_error","code":"other","message":"当前会话已达 100 轮上限，请新开会话继续"}}`,
+		// A limit clause in prose without any JSON envelope must never rotate an identity.
+		"当前会话已达 100 轮上限，请新开会话继续（前面已完成对话不受影响）",
 		undefined, null, 42,
 	]) assert.equal(shared.matchSessionLimit(failure(error)), undefined, String(error));
-	for (const patch of [{ role: "user" }, { stopReason: "aborted" }, { stopReason: "stop" }, { provider: "other" }, { provider: undefined }]) {
+	for (const patch of [{ role: "user" }, { stopReason: "aborted" }, { stopReason: "stop" }, { errorMessage: 42 }, { errorMessage: {} }]) {
 		assert.equal(shared.matchSessionLimit(failure(CALL, patch)), undefined);
 	}
+});
+
+test("any provider and any endpoint shape is recognized", () => {
+	const limit = "当前会话已达 100 轮上限，请新开会话继续（前面已完成对话不受影响）";
+	const flat = JSON.stringify({ code: "invalid_request_error", message: limit, type: "invalid_request_error" });
+	const nested = JSON.stringify({ error: { type: "invalid_request_error", message: limit } });
+	const nestedNullCode = JSON.stringify({ error: { type: "invalid_request_error", code: null, message: limit } });
+	// Pi formats failures differently per API; all of these must match.
+	for (const errorMessage of [
+		`jcpx-tmp API error (400): ${flat}`,
+		`OpenAI API error (400): ${flat}`,
+		`openrouter API error (400): ${flat}`,
+		`Azure OpenAI API error (400): ${flat}`,
+		`relay-2 API error (400): ${flat}`,
+		`400: ${flat}`,
+		`429: ${flat}`,
+		`Error: ${PROVIDER} API error (400): ${flat}`,
+		flat,
+		nested,
+		nestedNullCode,
+		`400: ${nested}`,
+		`anthropic API error (400): ${nested}`,
+		// Prose containing braces before the real body must not stop the scan.
+		`Request failed {retry} — relay API error (400): ${flat}`,
+	]) assert.equal(shared.matchSessionLimit(failure(errorMessage)), "round-limit", errorMessage);
+	// The provider field is never inspected.
+	for (const provider of ["jcpx-tmp", "openai", "anthropic", "other-relay", "", undefined]) {
+		assert.equal(shared.matchSessionLimit(failure(ROUND, { provider })), "round-limit", String(provider));
+	}
+});
+
+test("unrelated real-world failures never rotate an identity", () => {
+	for (const errorMessage of [
+		'OpenAI API error (400): {"error":{"message":"Your input exceeds the context window of this model","type":"invalid_request_error","code":"context_length_exceeded"}}',
+		"prompt is too long: 213462 tokens > 200000 maximum",
+		'relay API error (400): {"error":{"message":"Invalid value for tool","type":"invalid_request_error"}}',
+		'relay API error (400): {"code":"invalid_request_error","message":"账号已达 100 轮上限，请新开会话继续","type":"invalid_request_error"}',
+		'relay API error (400): {"code":"invalid_request_error","message":"当前会话已达 100 轮上限","type":"invalid_request_error"}',
+		'relay API error (400): {"code":"invalid_request_error","message":"当前会话已达 100 轮上限，请稍后重试","type":"invalid_request_error"}',
+		'relay API error (400): {"code":"invalid_request_error","message":"当前会话已达 1000 轮上限，请新开会话继续","type":"invalid_request_error"}',
+	]) assert.equal(shared.matchSessionLimit(failure(errorMessage)), undefined, errorMessage);
+});
+
+test("a trailing retry hint still leaves the first complete body readable", () => {
+	const hinted = `${CALL}\n\n[kun-retry-nl] provider returned error; treating no-limit mode (any error) as retryable.`;
+	assert.equal(shared.matchSessionLimit(failure(hinted)), "call-limit");
+	// A second JSON object appended after the hint must not shadow the real body.
+	assert.equal(shared.matchSessionLimit(failure(`${CALL}\n\n{"code":"server_error"}`)), "call-limit");
+	assert.equal(shared.matchSessionLimit(failure(`${CONTEXT}\n\n{"code":"server_error"}`)), "context-limit");
 });
 
 test("retry hint keeps the original error and is idempotent", () => {

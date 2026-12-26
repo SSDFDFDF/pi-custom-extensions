@@ -1,7 +1,7 @@
 /**
  * 会话上限错误的共享识别与协调（跨扩展）
  *
- * 背景：jcpx-tmp 网关用以下 HTTP 400 表示会话上限：
+ * 背景：网关用以下 HTTP 400 表示会话上限（不限端点、不限 provider）：
  *   1. 本会话累计调用已达 100 次上限
  *   2. 当前会话上下文已接近 250K 上限
  *   3. 当前会话已达 100 轮上限
@@ -27,7 +27,10 @@ export interface SessionLimitToggle {
 	enabled: boolean;
 }
 
-const PREFIX = /^(?:Error: )?jcpx-tmp API error \(400\):\s*/;
+const INVALID_REQUEST = "invalid_request_error";
+
+/** Recognized session-limit classes. */
+export type SessionLimitKind = "call-limit" | "context-limit" | "round-limit" | "manual-limit";
 
 // Match the whole limit clause and the instruction, not numbers in arbitrary provider text.
 const TRAILING_NOTE = /[。.!！]?(?:（[^（）]*）|\([^()]*\))[。.!！]?$/u;
@@ -62,32 +65,93 @@ function endOfJsonObject(text: string): number | undefined {
 }
 
 /**
- * Only the gateway's own assistant failure: provider jcpx-tmp, HTTP 400,
- * invalid_request_error in both code and type, and a recognized session limit.
- * Text appended after the JSON body (a retry hint from another extension) is ignored.
+ * True when the object starting at `from` is an element of a JSON array rather
+ * than a body in its own right. The scan below finds braces anywhere, so without
+ * this guard `[{...}]` would match on the inner object and treat an array-wrapped
+ * payload as a gateway limit.
+ */
+function isArrayElement(text: string, from: number): boolean {
+	for (let i = from - 1; i >= 0; i--) {
+		const ch = text[i];
+		if (/\s/u.test(ch)) continue;
+		return ch === "[" || ch === ",";
+	}
+	return false;
+}
+
+/**
+ * First parseable JSON object in a provider failure string. Pi formats failures
+ * differently per API — `<label> API error (<status>): <body>`, `<status>: <body>`,
+ * or a body the SDK already folded into the message — so no prefix shape is
+ * assumed and each `{` is tried until one yields a complete object. Bounded, so a
+ * pathological message cannot cost more than a few parses.
+ */
+function extractErrorBody(text: string): unknown {
+	let from = text.indexOf("{");
+	for (let attempts = 0; from !== -1 && attempts < 8; attempts++) {
+		if (!isArrayElement(text, from)) {
+			const end = endOfJsonObject(text.slice(from));
+			if (end !== undefined) {
+				try {
+					return JSON.parse(text.slice(from, from + end));
+				} catch {
+					/* Not an object boundary; try the next brace. */
+				}
+			}
+		}
+		from = text.indexOf("{", from + 1);
+	}
+	return undefined;
+}
+
+/**
+ * The human message of an invalid-request failure, read from either body shape:
+ * the flat one this gateway emits (`{code, type, message}`) or the standard
+ * nested one used by OpenAI- and Anthropic-compatible endpoints
+ * (`{error: {type, message}}`).
+ *
+ * Both markers are required on the flat shape. A nested envelope may legitimately
+ * carry `code: null`, but any other explicit code is a different failure class and
+ * must not rotate an identity.
+ */
+function readInvalidRequestMessage(body: unknown): string | undefined {
+	if (!body || typeof body !== "object" || Array.isArray(body)) return undefined;
+	const flat = body as Record<string, unknown>;
+	if (flat.code === INVALID_REQUEST && flat.type === INVALID_REQUEST && typeof flat.message === "string") {
+		return flat.message;
+	}
+	const nested = flat.error;
+	if (nested && typeof nested === "object" && !Array.isArray(nested)) {
+		const inner = nested as Record<string, unknown>;
+		if (inner.type !== INVALID_REQUEST || typeof inner.message !== "string") return undefined;
+		if (typeof inner.code === "string" && inner.code !== INVALID_REQUEST) return undefined;
+		return inner.message;
+	}
+	return undefined;
+}
+
+/**
+ * A recognized session limit from any provider or endpoint: an assistant failure
+ * whose body is an `invalid_request_error` carrying one of the gateway limit
+ * clauses plus an instruction to open a new session. The provider name, the
+ * endpoint and the HTTP status are never inspected.
+ *
+ * Text appended after the JSON body (a retry hint from another extension) is
+ * ignored, and a body-less message never matches: the markers plus the exact
+ * limit clause are what keep an arbitrary error from rotating an identity.
  */
 export function matchSessionLimit(message: {
 	role?: unknown;
 	stopReason?: unknown;
 	provider?: unknown;
 	errorMessage?: unknown;
-}): "call-limit" | "context-limit" | "round-limit" | "manual-limit" | undefined {
-	if (message.role !== "assistant" || message.stopReason !== "error" || message.provider !== "jcpx-tmp") return;
+}): SessionLimitKind | undefined {
+	if (message.role !== "assistant" || message.stopReason !== "error") return;
 	if (typeof message.errorMessage !== "string") return;
-	const prefix = PREFIX.exec(message.errorMessage);
-	if (!prefix) return;
-	const rest = message.errorMessage.slice(prefix[0].length);
-	const end = endOfJsonObject(rest);
-	if (end === undefined) return;
-	let body;
-	try {
-		body = JSON.parse(rest.slice(0, end));
-	} catch {
-		return;
-	}
-	if (body?.code !== "invalid_request_error" || body.type !== "invalid_request_error") return;
-	const text = body.message;
-	if (typeof text !== "string") return;
+	const body = extractErrorBody(message.errorMessage);
+	if (body === undefined) return;
+	const text = readInvalidRequestMessage(body);
+	if (text === undefined) return;
 	const main = text.trim().replace(TRAILING_NOTE, "");
 	if (/\d\s+\d/u.test(main)) return; // Never turn "1 00" into "100".
 	const reason = NEW_SESSION.exec(main.replace(/\s+/gu, ""))?.[1];

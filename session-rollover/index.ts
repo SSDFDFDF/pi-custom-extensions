@@ -1,5 +1,5 @@
 /**
- * session-rollover — jcpx-tmp 会话上限错误的自动接续
+ * session-rollover — 会话上限错误的自动接续（不限端点和 provider）
  *
  * 所有识别到的会话上限都走同一套自动接续（见 ../shared/session-limit.ts）：
  *   1. 本会话累计调用已达 100 次上限
@@ -318,7 +318,7 @@ export default function sessionRollover(pi: ExtensionAPI): void {
 	});
 
 	pi.registerCommand(COMMAND, {
-		description: `jcpx-tmp 会话上限自动接续（当前会话或全局）：${USAGE}`,
+		description: `会话上限自动接续，不限端点（当前会话或全局）：${USAGE}`,
 		handler: async (args, ctx) => {
 			const command = args.trim().toLowerCase().replace(/\s+/g, " ");
 			const manager = ctx.sessionManager;
