@@ -1,31 +1,34 @@
 /**
  * session-rollover — jcpx-tmp 会话上限错误的自动接续
  *
- * 网关用两句 HTTP 400 表示“这个远端会话不能再用了”（见 ../shared/session-limit.ts）：
+ * 所有识别到的会话上限都走同一套自动接续（见 ../shared/session-limit.ts）：
  *   1. 本会话累计调用已达 100 次上限
  *   2. 当前会话上下文已接近 250K 上限
+ *   3. 当前会话已达 100 轮上限
+ *   4. 以上文案的空格、标点、措辞变体
  *
  * 命中后的动作（每个 Pi 会话独立）：
  *
- *   message_end（命中，且本会话已 /rollover on）
+ *   message_end（命中，且已在当前会话或全局启用）
  *     ├─ 先轮换远端会话标识：让 client-mimic 换一套全新的、彼此独立的 root 标识
  *     │  （session/thread/window/claude/device 全部重新生成，不继承父会话），
  *     │  profile 与会话配置不变。轮换在压缩之前完成，所以压缩请求本身也用新标识，
  *     │  不会和已经过长的旧远端会话并在一起。
- *     ├─ 需要压缩（上下文上限，或本地确认调用数/上下文已到阈值）：
+ *     ├─ 需要压缩（上下文上限、100 轮上限、正则变体，或本地确认调用数/上下文已到阈值）：
  *     │    ctx.compact()（内部先 abort 当前运行）→ 真实摘要压缩 → 完成后发接续语。
- *     │    压缩失败或被取消则停止，不接续。
+ *     │    压缩失败或被取消则停止，不接续；Pi 没有可压缩的历史时直接接续。
  *     └─ 不需要压缩：把原错误改成“已轮换，请重试一次”，交给 Pi 原生重试；
  *          失败的那次尝试由 Pi 自己从上下文里剔除，等于从中断处继续。
  *
- * 默认关闭。只有 `/rollover on` 之后才生效；`/rollover off`、`/reload`、切换会话
- * 都会立即失效。不新开 Pi 会话，不安装请求中间件，不接管压缩实现。
+ * 默认关闭。`/rollover on` 仅当前会话有效，`/rollover global on` 持久启用所有加载
+ * 本扩展的会话。不新开 Pi 会话，不安装请求中间件，不接管压缩实现。
  */
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { existsSync, readFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import process from "node:process";
 import {
 	markSessionLimit,
@@ -36,10 +39,21 @@ import {
 } from "../shared/session-limit.ts";
 
 const COMMAND = "rollover";
+// Pi refuses to summarize when no older history is left. That is not a failure to recover from.
+const NOTHING_TO_COMPACT = /^(?:Nothing to compact|Already compacted)/;
+type SessionLimit = NonNullable<ReturnType<typeof matchSessionLimit>>;
+const LIMIT_LABEL: Record<SessionLimit, string> = {
+	"call-limit": "100 次调用上限",
+	"context-limit": "250K 上下文上限",
+	"round-limit": "100 轮上限",
+	"manual-limit": "会话上限",
+};
+const USAGE = "/rollover on | off | status | global on | global off | global status";
 const REGISTRY_KEY = Symbol.for("pi.client-mimic.rewrite-service-registry");
 const SERVICE_VERSION = 1;
 
 interface RolloverConfig {
+	globalEnabled: boolean;
 	/** 远端声明的调用上限；本地确认达到后，命中错误时先压缩再接续。 */
 	callLimit: number;
 	/** 本地估算达到该 token 数时，命中上限错误后先压缩再接续。 */
@@ -53,6 +67,7 @@ interface RolloverConfig {
 }
 
 const DEFAULT_CONFIG: RolloverConfig = {
+	globalEnabled: false,
 	callLimit: 100,
 	compactAtTokens: 240_000,
 	maxContinuations: 3,
@@ -66,14 +81,37 @@ function positiveInt(value: unknown, fallback: number): number {
 	return Number.isFinite(number) && number >= 1 ? Math.floor(number) : fallback;
 }
 
-/** Read-only: a missing or broken file falls back to defaults, nothing is written. */
-function loadConfig(): RolloverConfig {
+function readConfig(path: string): Record<string, unknown> {
+	let text: string;
 	try {
-		const dir = process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent");
-		const path = join(dir, "session-rollover.config.json");
-		if (!existsSync(path)) return { ...DEFAULT_CONFIG };
-		const raw = JSON.parse(readFileSync(path, "utf8")) as Partial<RolloverConfig>;
+		text = readFileSync(path, "utf8");
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
+		throw error;
+	}
+	const raw = JSON.parse(text);
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("配置应为 JSON 对象");
+	return raw;
+}
+
+// Only explicit global commands write. Preserve unknown fields and never replace a broken file.
+function saveGlobal(path: string, enabled: boolean): void {
+	const raw = readConfig(path);
+	mkdirSync(dirname(path), { recursive: true });
+	const tmp = `${path}.${randomUUID()}.tmp`;
+	try {
+		writeFileSync(tmp, `${JSON.stringify({ ...raw, globalEnabled: enabled }, null, 2)}\n`, { flag: "wx", mode: 0o600 });
+		renameSync(tmp, path);
+	} finally {
+		rmSync(tmp, { force: true });
+	}
+}
+
+function loadConfig(path: string): RolloverConfig {
+	try {
+		const raw = readConfig(path);
 		return {
+			globalEnabled: raw.globalEnabled === true,
 			callLimit: positiveInt(raw.callLimit, DEFAULT_CONFIG.callLimit),
 			compactAtTokens: positiveInt(raw.compactAtTokens, DEFAULT_CONFIG.compactAtTokens),
 			maxContinuations: positiveInt(raw.maxContinuations, DEFAULT_CONFIG.maxContinuations),
@@ -119,7 +157,7 @@ function rotateRemoteIdentity(piSessionId: string): RotateOutcome {
 }
 
 interface SessionState {
-	enabled: boolean;
+	mode: "off" | "session" | "global";
 	/** 当前远端标识下成功的对话调用数；轮换后清零。 */
 	calls: number;
 	/** 接续次数；用户发新消息时清零。 */
@@ -129,27 +167,33 @@ interface SessionState {
 }
 
 export default function sessionRollover(pi: ExtensionAPI): void {
-	let cfg = loadConfig();
+	const dir = process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent");
+	const path = join(dir, "session-rollover.config.json");
+	let cfg = DEFAULT_CONFIG;
 	const states = new WeakMap<object, SessionState>();
 
-	function stateOf(manager: object): SessionState {
-		let state = states.get(manager);
-		if (!state) {
-			state = { enabled: false, calls: 0, continuations: 0, compacting: false };
-			states.set(manager, state);
+	function setMode(manager: object, mode: SessionState["mode"]): SessionState {
+		const previous = states.get(manager);
+		const enabled = mode !== "off";
+		const wasEnabled = !!previous && previous.mode !== "off";
+		if (previous && enabled === wasEnabled) {
+			// Switching from local to global must not reset a running turn's budget.
+			previous.mode = mode;
+			return previous;
+		}
+		// Replacing the state also invalidates callbacks from an earlier activation.
+		const state = { mode, calls: 0, continuations: 0, compacting: false };
+		states.set(manager, state);
+		if (enabled !== wasEnabled) {
+			pi.events.emit(SESSION_LIMIT_TOGGLE, { manager, enabled } satisfies SessionLimitToggle);
 		}
 		return state;
 	}
 
-	function setEnabled(manager: object, on: boolean): void {
-		const state = stateOf(manager);
-		if (state.enabled === on) return;
-		state.enabled = on;
-		state.calls = 0;
-		state.continuations = 0;
-		state.compacting = false;
-		// No error text, credentials or request content on the event bus.
-		pi.events.emit(SESSION_LIMIT_TOGGLE, { manager, enabled: on } satisfies SessionLimitToggle);
+	function refresh(manager: object): SessionState {
+		cfg = loadConfig(path);
+		const local = states.get(manager)?.mode === "session";
+		return setMode(manager, cfg.globalEnabled ? "global" : local ? "session" : "off");
 	}
 
 	function notify(ctx: ExtensionContext, text: string, level: "info" | "warning" | "error" = "info"): void {
@@ -171,40 +215,46 @@ export default function sessionRollover(pi: ExtensionAPI): void {
 	}
 
 	pi.on("session_start", (_event, ctx) => {
-		cfg = loadConfig();
-		// Always off until the user opts in for this conversation.
-		setEnabled(ctx.sessionManager, false);
+		setMode(ctx.sessionManager, "off");
+		refresh(ctx.sessionManager);
+	});
+
+	// Also covers already open agents, including those in other processes or on another bus.
+	// Synchronize before message_end, since kun-retry may be the first handler there.
+	pi.on("turn_start", (_event, ctx) => {
+		refresh(ctx.sessionManager);
 	});
 
 	pi.on("session_shutdown", (_event, ctx) => {
 		// Publish the off state first: a manager reused by a replacement session
 		// must not keep kun-retry's guard from the previous owner.
-		setEnabled(ctx.sessionManager, false);
+		setMode(ctx.sessionManager, "off");
 		states.delete(ctx.sessionManager);
 	});
 
 	// A new user request starts a fresh continuation budget.
 	pi.on("input", (event, ctx) => {
 		if (event.source === "extension") return;
-		stateOf(ctx.sessionManager).continuations = 0;
+		const state = states.get(ctx.sessionManager);
+		if (state) state.continuations = 0;
 	});
 
 	// Track the actual remote session accounting: only successful agent-loop
 	// responses count, and the counter follows the current identity.
 	pi.on("after_provider_response", (event, ctx) => {
 		const state = states.get(ctx.sessionManager);
-		if (!state?.enabled || event.status < 200 || event.status >= 300) return;
+		if (!state || state.mode === "off" || event.status < 200 || event.status >= 300) return;
 		state.calls += 1;
 	});
 
 	pi.on("message_end", (event, ctx) => {
-		const state = states.get(ctx.sessionManager);
-		if (!state?.enabled || state.compacting) return undefined;
+		const manager = ctx.sessionManager;
+		const state = states.get(manager);
+		if (!state || state.mode === "off" || state.compacting) return undefined;
 		const message = event.message;
 		if (message.role !== "assistant" || ctx.signal?.aborted) return undefined;
 		const limit = matchSessionLimit(message);
 		if (!limit) return undefined;
-
 		if (state.continuations >= cfg.maxContinuations) {
 			notify(ctx, `已连续 ${state.continuations} 次更换远端会话仍收到上限错误，停止自动接续。`, "warning");
 			return undefined;
@@ -212,7 +262,7 @@ export default function sessionRollover(pi: ExtensionAPI): void {
 
 		// Rotate before anything else, so compaction and the next request both use
 		// the fresh identity instead of merging into the exhausted remote session.
-		const rotation = rotateRemoteIdentity(ctx.sessionManager.getSessionId());
+		const rotation = rotateRemoteIdentity(manager.getSessionId());
 		if (!rotation.rotated) {
 			notify(ctx, `无法更换远端会话标识：${rotation.reason}。已停止自动接续。`, "error");
 			return undefined;
@@ -222,10 +272,12 @@ export default function sessionRollover(pi: ExtensionAPI): void {
 		state.calls = 0;
 
 		const tokens = contextTokens(ctx);
-		const reached = limit === "context-limit"
+		// Only the exact call-limit message keeps a threshold check. For every other recognized
+		// limit the gateway already declared this session unusable, so compaction is never skipped.
+		const reached = limit !== "call-limit"
 			|| callsBeforeRotation >= cfg.callLimit
 			|| (tokens !== null && tokens >= cfg.compactAtTokens);
-		const detail = `第 ${state.continuations} 次；切换前成功调用 ${callsBeforeRotation} 次，上下文 ${tokens ?? "未知"} tokens`;
+		const detail = `${LIMIT_LABEL[limit]}；第 ${state.continuations} 次；切换前成功调用 ${callsBeforeRotation} 次，上下文 ${tokens ?? "未知"} tokens`;
 
 		if (!reached) {
 			// One native Pi retry: the failed attempt is omitted from the projection,
@@ -239,14 +291,26 @@ export default function sessionRollover(pi: ExtensionAPI): void {
 
 		state.compacting = true;
 		notify(ctx, `远端会话已更换（${detail}），先压缩上下文再继续。`);
+		const finishCompaction = () => {
+			if (states.get(manager) !== state || !state.compacting || refresh(manager) !== state) return false;
+			state.compacting = false;
+			return true;
+		};
+		const continueTask = (text: string) => {
+			notify(ctx, text);
+			pi.sendUserMessage(cfg.continuePrompt, { deliverAs: "followUp", expandPromptTemplates: false });
+		};
 		ctx.compact({
 			onComplete: () => {
-				state.compacting = false;
-				notify(ctx, "压缩完成，接续中断的任务。");
-				pi.sendUserMessage(cfg.continuePrompt, { deliverAs: "followUp", expandPromptTemplates: false });
+				if (finishCompaction()) continueTask("压缩完成，接续中断的任务。");
 			},
 			onError: (error) => {
-				state.compacting = false;
+				if (!finishCompaction()) return;
+				// The identity was already rotated, so an empty history must not strand the turn.
+				if (NOTHING_TO_COMPACT.test(error.message)) {
+					continueTask("没有可压缩的历史，已直接接续中断的任务。");
+					return;
+				}
 				notify(ctx, `压缩未完成（${error.message}），已停止自动接续。`, "warning");
 			},
 		});
@@ -254,19 +318,36 @@ export default function sessionRollover(pi: ExtensionAPI): void {
 	});
 
 	pi.registerCommand(COMMAND, {
-		description: "jcpx-tmp 会话上限自动接续：/rollover on | off | status（仅当前会话，默认关闭）",
+		description: `jcpx-tmp 会话上限自动接续（当前会话或全局）：${USAGE}`,
 		handler: async (args, ctx) => {
-			const command = args.trim().toLowerCase();
-			const state = stateOf(ctx.sessionManager);
-			if (command === "on" || command === "off") setEnabled(ctx.sessionManager, command === "on");
-			else if (command && command !== "status") {
-				ctx.ui.notify("用法：/rollover on | off | status", "warning");
+			const command = args.trim().toLowerCase().replace(/\s+/g, " ");
+			const manager = ctx.sessionManager;
+			const global = /^global (on|off|status)$/.exec(command)?.[1];
+			if (global === "on" || global === "off") {
+				try {
+					saveGlobal(path, global === "on");
+				} catch (error) {
+					ctx.ui.notify(`session-rollover: 无法保存全局开关：${error}`, "error");
+					return;
+				}
+			}
+			let state = refresh(manager);
+			if (command === "on" || command === "off") {
+				if (cfg.globalEnabled) {
+					ctx.ui.notify("session-rollover: 全局已启用。要单独设置当前会话，请先执行 /rollover global off。", "warning");
+					return;
+				}
+				state = setMode(manager, command === "on" ? "session" : "off");
+			} else if (command && command !== "status" && !global) {
+				ctx.ui.notify(`用法：${USAGE}`, "warning");
 				return;
 			}
 			const tokens = contextTokens(ctx);
+			const status = state.mode === "global" ? "全局已启用（含子 Agent）"
+				: state.mode === "session" ? "已启用（仅当前会话），全局已关闭" : "已关闭（全局和当前会话）";
 			ctx.ui.notify(
 				[
-					`session-rollover: ${state.enabled ? "已启用" : "已关闭"}（仅当前会话）`,
+					`session-rollover: ${status}`,
 					`本轮已接续 ${state.continuations}/${cfg.maxContinuations} 次；当前标识成功调用 ${state.calls}/${cfg.callLimit} 次`,
 					`当前上下文 ${tokens ?? "未知"} tokens，压缩阈值 ${cfg.compactAtTokens}`,
 				].join("\n"),

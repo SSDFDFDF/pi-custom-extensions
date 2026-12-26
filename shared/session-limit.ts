@@ -1,25 +1,26 @@
 /**
  * 会话上限错误的共享识别与协调（跨扩展）
  *
- * 背景：jcpx-tmp 网关用两句 HTTP 400 表示“这个远端会话不能再用了”：
+ * 背景：jcpx-tmp 网关用以下 HTTP 400 表示会话上限：
  *   1. 本会话累计调用已达 100 次上限
  *   2. 当前会话上下文已接近 250K 上限
+ *   3. 当前会话已达 100 轮上限
  *
- * session-rollover 负责轮换远端会话标识并接续；kun-retry 在 nl 模式下会把
+ * session-rollover 负责处理上限；kun-retry 在 nl 模式下会把
  * 任何错误都当成可重试，于是用同一个远端会话反复重试（日志里连续 99 次）。
  *
  * 两个扩展的 message_end 处理器按加载顺序串联，前一个的返回值会传给后一个，
  * 所以“事后抢认领”一定来不及：必须在改写发生之前就约定好。
  *
  * 约定：
- * - 开关通过 Pi 事件总线在命令执行时同步，不依赖加载顺序。
+ * - 开关通过 Pi 事件总线在会话启动、轮次开始或命令执行时同步，不依赖加载顺序。
  * - 两个扩展用同一个 matchSessionLimit 判断原始错误。
  * - session-rollover 改写后的消息用 markSessionLimit 标记，kun-retry 看到标记
  *   就不再追加自己的重试提示、也不计入模型轮换。标记放在 WeakSet 里，不会写进
  *   会话文件。
  */
 
-/** Published on explicit toggle, not during message_end: either extension may run first. */
+/** Publish mode changes before message_end: either extension may run first. */
 export const SESSION_LIMIT_TOGGLE = "session-rollover:toggle:v1";
 export interface SessionLimitToggle {
 	manager: object;
@@ -27,6 +28,16 @@ export interface SessionLimitToggle {
 }
 
 const PREFIX = /^(?:Error: )?jcpx-tmp API error \(400\):\s*/;
+
+// Match the whole limit clause and the instruction, not numbers in arbitrary provider text.
+const TRAILING_NOTE = /[。.!！]?(?:（[^（）]*）|\([^()]*\))[。.!！]?$/u;
+const NEW_SESSION = /^(.{1,40}上限)[，,。.;；:：!！]?请(?:直接)?(?:新开(?:一个)?会话|(?:开启|创建|打开)(?:一个)?新会话)(?:继续(?:对话)?)?[。.!！]?$/u;
+const ROUND_LIMIT = /^(?:当前|本|该)会话(?:累计)?(?:已达到?|已超过)100轮的?上限$/u;
+const CALL_LIMIT_PATTERN = /^(?:当前|本|该)会话(?:累计)?调用(?:次数)?(?:已达到?|已超过)100次的?上限$/u;
+const CONTEXT_LIMIT_PATTERN = /^(?:当前|本|该)会话的?上下文(?:已?接近|已达到?|已超过)250k(?:tokens?)?的?上限$/iu;
+
+// Every recognized limit is handled by session-rollover. Only the exact call-limit message
+// keeps a compaction threshold; all other matches must compact before continuing.
 const CALL_LIMIT = "本会话累计调用已达 100 次上限，请新开会话继续（前面已合格记录不受影响）";
 const CONTEXT_LIMIT = "当前会话上下文已接近 250K 上限，请直接新开一个会话继续（此前已完成的轮次会自动保留计入通过率）";
 
@@ -52,7 +63,7 @@ function endOfJsonObject(text: string): number | undefined {
 
 /**
  * Only the gateway's own assistant failure: provider jcpx-tmp, HTTP 400,
- * invalid_request_error in both code and type, and one of the two exact messages.
+ * invalid_request_error in both code and type, and a recognized session limit.
  * Text appended after the JSON body (a retry hint from another extension) is ignored.
  */
 export function matchSessionLimit(message: {
@@ -60,7 +71,7 @@ export function matchSessionLimit(message: {
 	stopReason?: unknown;
 	provider?: unknown;
 	errorMessage?: unknown;
-}): "call-limit" | "context-limit" | undefined {
+}): "call-limit" | "context-limit" | "round-limit" | "manual-limit" | undefined {
 	if (message.role !== "assistant" || message.stopReason !== "error" || message.provider !== "jcpx-tmp") return;
 	if (typeof message.errorMessage !== "string") return;
 	const prefix = PREFIX.exec(message.errorMessage);
@@ -75,8 +86,15 @@ export function matchSessionLimit(message: {
 		return;
 	}
 	if (body?.code !== "invalid_request_error" || body.type !== "invalid_request_error") return;
-	if (body.message === CALL_LIMIT) return "call-limit";
-	if (body.message === CONTEXT_LIMIT) return "context-limit";
+	const text = body.message;
+	if (typeof text !== "string") return;
+	const main = text.trim().replace(TRAILING_NOTE, "");
+	if (/\d\s+\d/u.test(main)) return; // Never turn "1 00" into "100".
+	const reason = NEW_SESSION.exec(main.replace(/\s+/gu, ""))?.[1];
+	if (!reason) return;
+	if (ROUND_LIMIT.test(reason)) return "round-limit";
+	if (CALL_LIMIT_PATTERN.test(reason)) return text === CALL_LIMIT ? "call-limit" : "manual-limit";
+	if (CONTEXT_LIMIT_PATTERN.test(reason)) return text === CONTEXT_LIMIT ? "context-limit" : "manual-limit";
 }
 
 const marked = new WeakSet<object>();

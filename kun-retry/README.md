@@ -104,7 +104,7 @@ Reload or restart each host process that loads this extension; files on disk do 
 
 ## How it works
 
-When [`session-rollover`](../session-rollover/) is enabled in this session, it owns the two exact `jcpx-tmp` HTTP 400 session limits (100 calls or 250K context). kun-retry adds no second retry hint and does not count them toward model rotation: the marked message already asks Pi for one native retry, and an unmarked one means session-rollover deliberately stopped. Without the guard, or after `/rollover off` or `/reload`, the normal policy applies.
+When [`session-rollover`](../session-rollover/) is enabled in this session, it owns the recognized `jcpx-tmp` HTTP 400 session limits (100 rounds, 100 calls or 250K context). It rotates, compacts and continues for every recognized limit, including the 100-round cap and wording variants. kun-retry adds no second retry hint and does not count them toward model rotation: the marked message already asks Pi for one native retry, and an unmarked one means session-rollover deliberately stopped. The normal policy applies when the guard is inactive. `/rollover global on` enables it for all sessions loading the extension, including subagents and reloaded sessions. `/rollover global off` returns to session-local mode.
 
 1. On match (legacy / status / pattern / nl), `message_end` appends  
    `provider returned error` so Pi’s `isRetryableAssistantError` accepts it.

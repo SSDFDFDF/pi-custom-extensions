@@ -161,7 +161,6 @@ export default function kunRetry(pi: ExtensionAPI) {
 		softAbortWarned: boolean;
 		requestSignal: AbortSignal | undefined;
 		lastIncomingUiAt: number;
-		guardSessionLimits?: boolean;
 	};
 	let runtime: Runtime | undefined;
 	let disposed = false;
@@ -495,13 +494,14 @@ export default function kunRetry(pi: ExtensionAPI) {
 		owner.status.refresh();
 	};
 
-	// The opt-in arrives on the session's event bus before the next failure.
-	// Never wait for another message_end handler to claim an already rewritten error.
+	// Global opt-in can arrive during session_start, before our own runtime exists.
+	// Keep it keyed by the exact manager, even when live sessions share a bus.
+	const guardedManagers = new WeakSet<object>();
 	pi.events?.on(SESSION_LIMIT_TOGGLE, (data) => {
 		const toggle = data as SessionLimitToggle | undefined;
-		if (runtime && toggle?.manager === runtime.manager && typeof toggle?.enabled === "boolean") {
-			runtime.guardSessionLimits = toggle.enabled;
-		}
+		if (disposed || !toggle?.manager || typeof toggle.manager !== "object") return;
+		if (toggle.enabled === true) guardedManagers.add(toggle.manager);
+		else if (toggle.enabled === false) guardedManagers.delete(toggle.manager);
 	});
 
 	// ── Lifecycle ──────────────────────────────────────────────────────────
@@ -602,12 +602,12 @@ export default function kunRetry(pi: ExtensionAPI) {
 		const stalled = owner.watchdog.consumeAbort();
 		owner.watchdog.stop();
 		owner.status.clear();
-		// session-rollover owns these two gateway errors once it is enabled.
+		// session-rollover owns recognized gateway session limits once enabled.
 		// - marked: it already rotated the remote identity and asked Pi for one
 		//   native retry, so a second hint or a model switch would fight it;
 		// - unmarked: it deliberately stopped (rotation failed, budget exhausted,
-		//   compaction running), and nl mode must not loop on the same session.
-		if (isSessionLimitMarked(message) || (owner.guardSessionLimits && matchSessionLimit(message))) {
+		//   round limit, compaction running), and nl mode must not loop on the same session.
+		if (isSessionLimitMarked(message) || (guardedManagers.has(ctx.sessionManager) && matchSessionLimit(message))) {
 			errorStreak = 0;
 			record(owner, "message_end_classified", { stopReason: message.stopReason, reason: "session_limit", rewritten: false });
 			return;

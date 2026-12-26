@@ -5,7 +5,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { createJiti } from "jiti";
 import { assistant, bounded, deferred, model, offlineSdk } from "../../stream-tail-guard/test/_runtime.mjs";
-import { CALL, CONTEXT, PROVIDER } from "./_errors.mjs";
+import { CALL, CONTEXT, PROVIDER, ROUND } from "./_errors.mjs";
 
 const { canAbortRequest } = await createJiti(import.meta.url).import("../../shared/request-control.ts");
 const root = fileURLToPath(new URL("../../", import.meta.url));
@@ -154,6 +154,44 @@ test("offline Pi SDK: rotate → compact when reached → continue", async (t) =
 			assert.equal(p.manager.getEntries().filter((e) => e.customType === "stream_tail_guard_request").length, 3);
 		});
 
+		await t.test(`global mode: every recognized limit rotates, compacts once and continues; guard index ${at}`, async (st) => {
+			config(guard, { globalEnabled: true });
+			st.after(() => config(guard, { globalEnabled: false }));
+			const p = await open(st, sdk, plugins);
+			await p.prompt("one");
+			await p.prompt(`/retry-models ${PROVIDER}/alternate`);
+			const errors = [
+				ROUND, ROUND.replace("已达 100 轮上限，", "已达到100轮上限, "),
+				CALL.replace("100 次", "100次"), CONTEXT.replace("250K", "250k"),
+			];
+			const identities = new Set();
+			for (const error of errors) {
+				const turnsBefore = p.turns().length;
+				const summariesBefore = p.summaries().length;
+				const compactionsBefore = p.compactions().length;
+				p.fail(error);
+				await p.prompt("session cap");
+				await until(() => p.session.isIdle && p.turns().length === turnsBefore + 2, error);
+				const [failed, continued] = p.turns().slice(-2);
+				const [summary] = p.summaries().slice(summariesBefore);
+				assert.notEqual(summary.headers["session-id"], failed.headers["session-id"], "rotated before compaction");
+				assert.equal(continued.headers["session-id"], summary.headers["session-id"], "continued with the fresh identity");
+				assert.notEqual(continued.headers["thread-id"], failed.headers["thread-id"]);
+				assert.ok(!continued.headers["x-codex-parent-thread-id"], "independent root, no parent");
+				identities.add(continued.headers["session-id"]);
+				assert.equal(p.summaries().length, summariesBefore + 1, "exactly one summary request");
+				assert.equal(p.compactions().length, compactionsBefore + 1);
+				assert.equal(p.compactions().at(-1).fromHook, false, "native compaction, not a fake checkpoint");
+				assert.ok(p.answers().some(m => m.errorMessage === error), "original gateway error kept");
+				assert.equal(p.answers().at(-1).stopReason, "stop");
+			}
+			assert.equal(identities.size, errors.length, "every limit used a fresh identity");
+			assert.equal(p.retries().length, 0, "no native retry on the compaction path");
+			assert.equal(p.session.model.id, "chat", "no model switch");
+			assert.equal(p.noticesFor("session-rollover:").filter(n => /先压缩上下文再继续/.test(n.text)).length, errors.length);
+			assert.ok(p.turns().every(r => r.control), "request ownership intact");
+		});
+
 		await t.test(`call limit below thresholds: rotate + one native retry, no compaction; guard index ${at}`, async (st) => {
 			const p = await open(st, sdk, plugins);
 			await p.prompt("one");
@@ -219,6 +257,55 @@ test("offline Pi SDK: rotate → compact when reached → continue", async (t) =
 			assert.ok(p.summaries().every((r) => r.control === false));
 		});
 	}
+
+	await t.test("global mode: a session Pi cannot compact still continues with the fresh identity", async (st) => {
+		config(guard, { globalEnabled: true });
+		st.after(() => config(guard, { globalEnabled: false }));
+		for (const plugins of [[guard, "kun-retry", "client-mimic"], ["kun-retry", "client-mimic", guard]]) {
+			const p = await open(st, sdk, plugins);
+			p.fail(ROUND);
+			await p.prompt("session cap");
+			await until(() => p.session.isIdle && p.answers().at(-1)?.stopReason === "stop", "continuation without compaction");
+			const [failed, continued] = p.turns();
+			assert.equal(p.turns().length, 2, "failed attempt plus one continuation");
+			assert.equal(p.summaries().length, 0);
+			assert.equal(p.compactions().length, 0);
+			assert.equal(p.retries().length, 0);
+			assert.notEqual(continued.headers["session-id"], failed.headers["session-id"]);
+			assert.equal(p.answers().at(-1).stopReason, "stop");
+			assert.ok(p.noticesFor("session-rollover:").some(n => /没有可压缩的历史/.test(n.text)));
+		}
+	});
+
+	await t.test("global mode: live sessions, new sessions in either plugin order and reload share only the switch", async (st) => {
+		const main = await open(st, sdk, [guard, "kun-retry"]);
+		const live = await open(st, sdk, ["kun-retry", guard]);
+		await main.prompt("/rollover global on");
+		assert.match(main.notices.at(-1).text, /全局已启用/);
+		const first = await open(st, sdk, [guard, "kun-retry"]);
+		const last = await open(st, sdk, ["kun-retry", guard]);
+		for (const p of [live, first, last]) {
+			// No client-mimic: an enabled guard must stop, not let nl retry the first error.
+			p.fail(CALL);
+			await p.prompt("first request");
+			assert.equal(p.retries().length, 0);
+			assert.equal(p.answers().at(-1).errorMessage, CALL);
+			assert.ok(p.noticesFor("session-rollover:").some(n => /client-mimic/.test(n.text)));
+		}
+		await bounded(first.session.reload(), "reload with global on");
+		await first.prompt("/rollover status");
+		assert.match(first.notices.at(-1).text, /全局已启用/);
+		first.fail(CALL);
+		await first.prompt("after reload");
+		assert.equal(first.retries().length, 0);
+		await main.prompt("/rollover global off");
+		for (const p of [live, first, last]) {
+			p.fail(CALL);
+			await p.prompt("global off restores previous policy");
+			assert.equal(p.retries().length, 1);
+			assert.match(p.answers().at(-2).errorMessage, /kun-retry-nl/);
+		}
+	});
 
 	await t.test("budget: three rotations per user request, then stop without handing over to nl", async (st) => {
 		const p = await open(st, sdk, [guard, "kun-retry", "client-mimic"]);

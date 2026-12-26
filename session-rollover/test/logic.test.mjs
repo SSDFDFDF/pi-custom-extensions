@@ -1,17 +1,65 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { beforeEach, test } from "node:test";
 import { createJiti } from "jiti";
-import { CALL, CONTEXT, PROVIDER } from "./_errors.mjs";
+import { CALL, CONTEXT, PROVIDER, ROUND } from "./_errors.mjs";
+
+let configPath;
+beforeEach((t) => {
+	const previousDir = process.env.PI_CODING_AGENT_DIR;
+	const dir = mkdtempSync(join(tmpdir(), "rollover-test-"));
+	t.after(() => {
+		if (previousDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = previousDir;
+		rmSync(dir, { recursive: true, force: true });
+	});
+	process.env.PI_CODING_AGENT_DIR = dir;
+	configPath = join(dir, "session-rollover.config.json");
+});
 
 const jiti = createJiti(import.meta.url);
 const shared = await jiti.import("../../shared/session-limit.ts");
 const { default: rollover } = await jiti.import("../index.ts");
 const failure = (errorMessage, patch = {}) => ({ role: "assistant", provider: PROVIDER, stopReason: "error", errorMessage, ...patch });
 
-test("recognize only the two exact jcpx-tmp 400 messages, including the UI Error: prefix", () => {
+function gatewayError(message) {
+	const body = { code: "invalid_request_error", message, type: "invalid_request_error" };
+	return failure(`${PROVIDER} API error (400): ${JSON.stringify(body)}`);
+}
+
+test("recognize the original gateway messages, including the UI Error: prefix", () => {
+	assert.equal(shared.matchSessionLimit(failure(ROUND)), "round-limit");
+	assert.equal(shared.matchSessionLimit(failure(`Error: ${ROUND}\n\n[kun-retry-nl] provider returned error`)), "round-limit");
 	assert.equal(shared.matchSessionLimit(failure(CALL)), "call-limit");
 	assert.equal(shared.matchSessionLimit(failure(`Error: ${CONTEXT}`)), "context-limit");
 	assert.equal(shared.matchSessionLimit(failure(CONTEXT.replace('{"code"', '{\n  "code"'))), "context-limit");
+});
+
+test("recognize session limit wording, spacing, punctuation and note variants", () => {
+	for (const message of [
+		"当前会话已达100轮上限，请新开会话继续",
+		" 本会话已达到 100 轮的上限, 请直接新开一个会话继续。 (历史记录会保留) ",
+		"该会话累计已超过100轮上限！请开启新会话（提示内容有变化）。",
+		"当前会话已达到100轮上限\n请创建一个新会话继续对话。",
+	]) assert.equal(shared.matchSessionLimit(gatewayError(message)), "round-limit", message);
+	for (const message of [
+		"当前会话累计调用次数已达到100次上限，请打开新会话继续！",
+		"本会话累计调用已达 100 次上限，请新开会话继续（新的说明）",
+		"本会话上下文已接近250k上限, 请新开会话。",
+		"该会话的上下文已达到 250 K Tokens 的上限；请直接新开一个会话继续",
+	]) assert.equal(shared.matchSessionLimit(gatewayError(message)), "manual-limit", message);
+});
+
+test("reject unrelated quotas, negations, malformed values and instructions that do not require a new session", () => {
+	for (const message of [
+		"账号已达100轮上限，请新开会话继续", "本会话尚未达到100轮上限，请新开会话继续",
+		"当前会话已达1 00轮上限，请新开会话继续", "当前会话已达1000轮上限，请新开会话继续",
+		"当前会话已达100轮上限，请稍后重试", "当前会话已达100轮上限，请新开会话继续或稍后重试",
+		"当前会话上下文已达到250M上限，请开启新会话", "示例：当前会话已达100轮上限，请新开会话继续",
+		"请求失败（当前会话已达100轮上限，请新开会话继续）", null, {}, ["本会话已达100轮上限，请新开会话继续"],
+	]) assert.equal(shared.matchSessionLimit(gatewayError(message)), undefined, String(message));
 });
 
 test("recognize the body even when another extension already appended a retry hint", () => {
@@ -23,6 +71,7 @@ test("recognize the body even when another extension already appended a retry hi
 test("reject other limits, quoted fragments, incorrect status or type, malformed JSON, and non-errors", () => {
 	for (const error of [
 		CALL.replace("100", "1000"), CONTEXT.replace("250K", "250M"), CALL.replace("请新开", "请稍后重试或新开"),
+		ROUND.replace("100 轮", "101 轮"), ROUND.replace("400", "429"), ROUND.replace("当前会话", "其他会话"),
 		CONTEXT.replace("400", "429"), CALL.replace("400", "500"), CALL.replace(PROVIDER, "other"),
 		CALL.replace('"message"', '"detail"'), CALL.replace('"code"', '"other"'),
 		CALL.replace('"type":"invalid_request_error"', '"type":"server_error"'),
@@ -60,7 +109,6 @@ function harness({ rotate = { rotated: true }, tokens = 10_000, compact } = {}) 
 	const notices = [];
 	const sent = [];
 	let command;
-	const manager = {};
 	const ctx = {
 		sessionManager: { getSessionId: () => "pi-session" },
 		hasUI: true,
@@ -93,11 +141,137 @@ test("off by default: no rotation, no rewrite, no compaction, no toggle noise", 
 	h.hooks.get("session_start")({}, h.ctx);
 	for (const arg of ["", "status", "off", "unknown"]) await h.command(arg);
 	assert.deepEqual(h.toggles, []);
+	assert.equal(existsSync(configPath), false);
 	let compacted = 0;
 	const result = h.end(failure(CALL), { compact: () => { compacted++; } });
 	assert.equal(result, undefined);
 	assert.equal(compacted, 0);
 	assert.deepEqual(h.sent, []);
+});
+
+test("global commands persist only the switch, keep other fields and take precedence over local commands", async () => {
+	const fields = { callLimit: 17, maxContinuations: 5, extra: { preserve: true } };
+	writeFileSync(configPath, JSON.stringify(fields));
+	const h = harness();
+	h.hooks.get("session_start")({}, h.ctx);
+	await h.command("on");
+	h.hooks.get("after_provider_response")({ status: 200 }, h.ctx);
+	await h.command("GLOBAL   ON");
+	assert.deepEqual(JSON.parse(readFileSync(configPath)), { ...fields, globalEnabled: true });
+	assert.match(h.notices.at(-1).text, /全局已启用/);
+	await h.command("off");
+	assert.equal(h.notices.at(-1).level, "warning");
+	await h.command("global status");
+	assert.match(h.notices.at(-1).text, /成功调用 1\/17/);
+	assert.deepEqual(h.toggles.map(t => t.enabled), [true]);
+	await h.command("global off");
+	assert.deepEqual(JSON.parse(readFileSync(configPath)), { ...fields, globalEnabled: false });
+	assert.deepEqual(h.toggles.map(t => t.enabled), [true, false]);
+	await h.command("on");
+	assert.match(h.notices.at(-1).text, /已启用（仅当前会话）/);
+});
+
+test("a headless agent starts enabled, keeps its own budget and picks up an external global off", async () => {
+	const main = harness();
+	main.hooks.get("session_start")({}, main.ctx);
+	await main.command("global on");
+	const child = harness();
+	child.ctx.hasUI = false;
+	child.hooks.get("session_start")({ reason: "fork" }, child.ctx);
+	assert.deepEqual(child.toggles.map(t => t.enabled), [true]);
+	for (let i = 0; i < 3; i++) {
+		child.hooks.get("turn_start")({}, child.ctx);
+		assert.ok(child.end(failure(CALL)).message);
+	}
+	child.hooks.get("turn_start")({}, child.ctx);
+	assert.equal(child.end(failure(CALL)), undefined);
+	assert.ok(main.end(failure(CALL)).message);
+	await main.command("global off");
+	child.hooks.get("turn_start")({}, child.ctx);
+	assert.deepEqual(child.toggles.map(t => t.enabled), [true, false]);
+	assert.deepEqual(child.notices, []);
+});
+
+test("a malformed config is never overwritten and non-boolean values do not opt in", async () => {
+	const h = harness();
+	for (const invalid of ["{broken", "[]", "null"]) {
+		writeFileSync(configPath, invalid);
+		h.hooks.get("session_start")({}, h.ctx);
+		await h.command("global on");
+		assert.equal(h.notices.at(-1).level, "error");
+		assert.equal(readFileSync(configPath, "utf8"), invalid);
+	}
+	writeFileSync(configPath, JSON.stringify({ globalEnabled: "true" }));
+	h.hooks.get("turn_start")({}, h.ctx);
+	assert.deepEqual(h.toggles, []);
+});
+
+test("disabled, re-enabled and shut down agents ignore stale compaction callbacks", async () => {
+	const main = harness();
+	main.hooks.get("session_start")({}, main.ctx);
+	for (const action of ["other agent disables", "off then on", "shutdown"]) {
+		await main.command("global on");
+		let pending;
+		const child = harness({ compact: callbacks => { pending = callbacks; } });
+		child.hooks.get("session_start")({}, child.ctx);
+		child.end(failure(CONTEXT));
+		if (action === "other agent disables") await main.command("global off");
+		if (action === "off then on") {
+			await child.command("global off");
+			await child.command("global on");
+		}
+		if (action === "shutdown") child.hooks.get("session_shutdown")({}, child.ctx);
+		pending.onComplete({ summary: "stale" });
+		assert.deepEqual(child.sent, [], action);
+	}
+});
+
+test("round caps and regex-only matches rotate, compact and continue even below the call thresholds", async () => {
+	const order = [];
+	const h = harness({
+		tokens: 30_000,
+		compact: callbacks => { order.push("compact"); callbacks.onComplete({ summary: "s" }); },
+	});
+	globalThis[Symbol.for("pi.client-mimic.rewrite-service-registry")].get("pi-session").rotateSessionIdentity = () => {
+		order.push("rotate");
+		return { rotated: true };
+	};
+	h.hooks.get("session_start")({}, h.ctx);
+	await h.command("on");
+	const limits = [
+		[failure(ROUND), /100 轮上限/],
+		[gatewayError("本会话已达到100轮上限,请新开会话继续"), /100 轮上限/],
+		[gatewayError("本会话累计调用已达100次上限，请新开会话继续"), /会话上限/],
+		[gatewayError("当前会话上下文接近250K上限，请新开会话继续"), /会话上限/],
+	];
+	for (const [message, label] of limits) {
+		h.hooks.get("input")({ source: "interactive" }, h.ctx);
+		const before = order.length;
+		assert.equal(h.end(message), undefined);
+		assert.deepEqual(order.slice(before), ["rotate", "compact"], String(message.errorMessage));
+		assert.match(h.notices.at(-2).text, new RegExp(`${label.source}.*先压缩`));
+		assert.match(h.notices.at(-1).text, /压缩完成/);
+	}
+	assert.equal(h.sent.length, limits.length, "one continuation per recognized limit");
+	assert.deepEqual(h.sent.at(-1).options, { deliverAs: "followUp", expandPromptTemplates: false });
+	await h.command("status");
+	assert.match(h.notices.at(-1).text, /已接续 1\/3/);
+});
+
+test("a session Pi cannot compact continues with the fresh identity; real failures stop", async () => {
+	for (const [reason, expected] of [
+		["Nothing to compact (session too small)", 1],
+		["Already compacted", 1],
+		["Compaction cancelled", 0],
+		["Summarization failed: 500", 0],
+	]) {
+		const h = harness({ tokens: 250_000, compact: callbacks => callbacks.onError(new Error(reason)) });
+		h.hooks.get("session_start")({}, h.ctx);
+		await h.command("on");
+		assert.equal(h.end(failure(CONTEXT)), undefined);
+		assert.equal(h.sent.length, expected, reason);
+		assert.match(h.notices.at(-1).text, expected ? /没有可压缩的历史.*接续/ : /压缩未完成.*停止自动接续/, reason);
+	}
 });
 
 test("call limit below thresholds: rotate, then one native retry with the original error kept", async () => {
