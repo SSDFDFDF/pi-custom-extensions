@@ -48,6 +48,7 @@ import {
 	ensureCodexIdentity,
 	extractSessionIdFromPath,
 	IDENTITY_RESET_FIELDS,
+	inheritsParentIdentity,
 	loadIdentityStore,
 	persistIdentityState,
 	resolveCodexIdentityOnSessionStart,
@@ -59,6 +60,7 @@ import {
 	type IdentityResetField,
 } from "./codex-identity.ts";
 import { applyCodexResponsesLite } from "./codex-lite.ts";
+import { createIsolationToggleTracker, rolloverGloballyEnabled } from "./isolation.ts";
 import {
 	DEFAULT_CONFIG,
 	formatStatus,
@@ -170,6 +172,51 @@ export default function clientMimic(pi: ExtensionAPI) {
 	// Codex and Claude identities stored together per Pi conversation.
 	const identityStore: CodexIdentityStore = { byPiSession: {} };
 	let identity: CodexIdentityState = createInitialIdentityState("");
+	/** Manager of the conversation that owns `identity`; keys the live toggle. */
+	let activeManager: object | undefined;
+	let notifyUser: ((text: string, level: "info" | "warning" | "error") => void) | undefined;
+
+	/**
+	 * Replace an inherited identity with an independent root, in place. Used when
+	 * session-rollover turns on while this conversation is already running. Never
+	 * touches the session configuration or the active profile, and never touches a
+	 * conversation other than the one that owns the toggled manager.
+	 */
+	const detachFromParent = (manager: object): boolean => {
+		if (manager !== activeManager) return false;
+		if (!sessionKey || identity.piSessionKey !== sessionKey) return false;
+		if (!inheritsParentIdentity(identity, sessionKey, identityStore)) return false;
+		const next = rotateIdentityState(identity);
+		const staged: CodexIdentityStore = { byPiSession: {} };
+		persistIdentityState(staged, next);
+		try {
+			// Persist first: a lock timeout must leave the live identity untouched.
+			saveIdentityStore(staged, undefined, { onlyKey: sessionKey, strict: true });
+		} catch (err) {
+			notifyUser?.(
+				`client-mimic: could not detach this conversation from its parent identity: ${err instanceof Error ? err.message : String(err)}`,
+				"error",
+			);
+			return false;
+		}
+		identity = next;
+		persistIdentityState(identityStore, next);
+		// Drop any snapshot captured before the detachment.
+		requestRewrite = undefined;
+		notifyUser?.("client-mimic: session-rollover is enabled; this conversation now uses an independent identity.", "info");
+		return true;
+	};
+
+	/**
+	 * Subscribed before any session starts, so a toggle emitted by another
+	 * extension's session_start is never missed regardless of load order.
+	 * `pi.events` is absent in hosts that do not provide a bus; the persisted
+	 * switch still applies there.
+	 */
+	const isolation = createIsolationToggleTracker(
+		pi.events?.on ? (channel, handler) => pi.events.on(channel, handler) : undefined,
+		(manager) => { detachFromParent(manager); },
+	);
 
 	const refresh = () => {
 		if (!sessionKey) return;
@@ -281,6 +328,10 @@ export default function clientMimic(pi: ExtensionAPI) {
 	pi.on("session_start", (event, ctx) => {
 		if (sessionKey) clearRewriteService(rewriteService, sessionKey);
 		sessionKey = ctx.sessionManager.getSessionId();
+		activeManager = ctx.sessionManager;
+		notifyUser = ctx.hasUI
+			? (text, level) => ctx.ui.notify(text, level)
+			: undefined;
 		configReady = false;
 		launchProfile = undefined;
 		requestRewrite = undefined;
@@ -292,7 +343,12 @@ export default function clientMimic(pi: ExtensionAPI) {
 				ctx.ui.notify(`client-mimic: ${err instanceof Error ? err.message : String(err)}`, "warning");
 			}
 		}
-		identity = resolveCodexIdentityOnSessionStart(event, ctx.sessionManager, identityStore);
+		// session-rollover meters by client session id, so an enabled switch forbids
+		// inheriting a parent's identity: this conversation gets its own root. The
+		// persisted switch covers other processes; the live toggle covers a switch
+		// flipped while this conversation was already running.
+		const independent = rolloverGloballyEnabled() || isolation.isEnabled(ctx.sessionManager);
+		identity = resolveCodexIdentityOnSessionStart(event, ctx.sessionManager, identityStore, { independent });
 		persistCurrentIdentity();
 
 		try {
@@ -358,6 +414,8 @@ export default function clientMimic(pi: ExtensionAPI) {
 	pi.on("session_shutdown", (_event, ctx) => {
 		clearRewriteService(rewriteService, sessionKey);
 		sessionKey = "";
+		activeManager = undefined;
+		notifyUser = undefined;
 		configReady = false;
 		launchProfile = undefined;
 		requestRewrite = undefined;

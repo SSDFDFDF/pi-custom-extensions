@@ -10,6 +10,7 @@ import {
 	advanceWindowChain,
 	ensureCodexIdentity,
 	extractSessionIdFromPath,
+	inheritsParentIdentity,
 	isUuidV4,
 	isUuidV7,
 	loadIdentityStore,
@@ -84,6 +85,110 @@ test("fork child shares session, new thread, has parent", () => {
 	assert.equal(child.parentThreadId, root.threadId);
 	assert.equal(child.windowNumber, 0);
 	assert.notEqual(child.windowId, root.windowId);
+});
+
+test("independent mode: a fork child gets its own root, nothing shared with the parent", () => {
+	const store: CodexIdentityStore = { byPiSession: {} };
+	const rootPi = uuidV7();
+	const childPi = uuidV7();
+	const rootPath = `/x/${rootPi}.jsonl`;
+
+	const root = resolveCodexIdentityOnSessionStart({ reason: "startup" }, sm(rootPi), store);
+	const child = resolveCodexIdentityOnSessionStart(
+		{ reason: "fork", previousSessionFile: rootPath },
+		sm(childPi, rootPath),
+		store,
+		{ independent: true },
+	);
+
+	assert.notEqual(child.sessionId, root.sessionId);
+	assert.equal(child.sessionId, child.threadId);
+	assert.equal(child.parentThreadId, undefined);
+	assert.notEqual(child.windowId, root.windowId);
+	assert.notEqual(child.installationId, root.installationId);
+	assert.notEqual(child.claudeSessionId, root.claudeSessionId);
+	assert.notEqual(child.deviceId, root.deviceId);
+	assert.equal(store.byPiSession[childPi].sessionId, child.sessionId, "the independent root is persisted");
+});
+
+test("independent mode: an already inherited record is replaced once, then restored", () => {
+	const store: CodexIdentityStore = { byPiSession: {} };
+	const rootPi = uuidV7();
+	const childPi = uuidV7();
+	const rootPath = `/x/${rootPi}.jsonl`;
+
+	const root = resolveCodexIdentityOnSessionStart({ reason: "startup" }, sm(rootPi), store);
+	const inherited = resolveCodexIdentityOnSessionStart(
+		{ reason: "fork", previousSessionFile: rootPath },
+		sm(childPi, rootPath),
+		store,
+	);
+	assert.equal(inherited.sessionId, root.sessionId);
+
+	const detached = resolveCodexIdentityOnSessionStart(
+		{ reason: "resume" },
+		sm(childPi, rootPath),
+		store,
+		{ independent: true },
+	);
+	assert.notEqual(detached.sessionId, root.sessionId);
+	assert.equal(detached.parentThreadId, undefined);
+
+	// Restarting must not rotate again; only the turn id is per-request.
+	const resumed = resolveCodexIdentityOnSessionStart(
+		{ reason: "resume" },
+		sm(childPi, rootPath),
+		store,
+		{ independent: true },
+	);
+	assert.equal(resumed.sessionId, detached.sessionId);
+	assert.equal(resumed.windowId, detached.windowId);
+	assert.notEqual(resumed.turnId, detached.turnId);
+});
+
+test("independent mode: an already independent record is restored, never rotated", () => {
+	const store: CodexIdentityStore = { byPiSession: {} };
+	const rootPi = uuidV7();
+	const root = resolveCodexIdentityOnSessionStart({ reason: "startup" }, sm(rootPi), store);
+	const advanced = advanceWindowChain(root);
+	store.byPiSession[rootPi] = { ...root, ...advanced, updatedAt: new Date().toISOString() };
+
+	const resumed = resolveCodexIdentityOnSessionStart(
+		{ reason: "resume" },
+		sm(rootPi),
+		store,
+		{ independent: true },
+	);
+	assert.equal(resumed.sessionId, root.sessionId);
+	assert.equal(resumed.windowId, advanced.windowId);
+	assert.equal(resumed.windowNumber, 1);
+});
+
+test("inheritsParentIdentity only flags records tied to another conversation", () => {
+	const store: CodexIdentityStore = { byPiSession: {} };
+	const rootPi = uuidV7();
+	const childPi = uuidV7();
+	const rootPath = `/x/${rootPi}.jsonl`;
+	const root = resolveCodexIdentityOnSessionStart({ reason: "startup" }, sm(rootPi), store);
+	const child = resolveCodexIdentityOnSessionStart(
+		{ reason: "fork", previousSessionFile: rootPath },
+		sm(childPi, rootPath),
+		store,
+	);
+
+	assert.equal(inheritsParentIdentity(root, rootPi, store), false, "the origin of a shared id is a root");
+	assert.equal(inheritsParentIdentity(child, childPi, store), true, "explicit parent thread");
+	// A child whose parent link was cleared still shares the parent's session id.
+	const orphaned = { sessionId: root.sessionId, threadId: child.threadId, parentThreadId: undefined };
+	assert.equal(inheritsParentIdentity(orphaned, childPi, store), true);
+	// A rotated child is its own root.
+	const rotated = resolveCodexIdentityOnSessionStart(
+		{ reason: "resume" },
+		sm(childPi, rootPath),
+		store,
+		{ independent: true },
+	);
+	assert.equal(inheritsParentIdentity(rotated, childPi, store), false);
 });
 
 test("grandchild inherits root session_id", () => {

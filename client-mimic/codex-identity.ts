@@ -46,6 +46,16 @@ export interface SessionManagerLike {
 	getHeader: () => { parentSession?: string } | null | undefined;
 }
 
+export interface ResolveIdentityOptions {
+	/**
+	 * Never inherit a parent conversation's `session_id`. Forks and subagents get
+	 * their own independent root identity, so a gateway that meters per session id
+	 * cannot charge them to the parent's quota and a child rotation cannot drag the
+	 * parent along.
+	 */
+	independent?: boolean;
+}
+
 export interface CodexBodyIds {
 	sessionId: string;
 	threadId: string;
@@ -163,28 +173,54 @@ export function rotateIdentityState(
 	return next;
 }
 
+/**
+ * True when this conversation's identity is still tied to another Pi conversation
+ * and must therefore be replaced by an independent root.
+ *
+ * Two shapes are recognized: an explicit parent thread, and a record that still
+ * shares another conversation's `session_id` while carrying its own `thread_id`
+ * (a child whose parent link was cleared, e.g. by `/mimic reset-ids
+ * parent_thread_id`). The origin of a shared session id is never flagged: a root
+ * has `thread_id === session_id`, so the parent keeps its identity.
+ */
+export function inheritsParentIdentity(
+	identity: Pick<CodexIdentityRecord, "sessionId" | "threadId" | "parentThreadId">,
+	piSessionKey: string,
+	store: CodexIdentityStore,
+): boolean {
+	if (identity.parentThreadId !== undefined) return true;
+	if (identity.threadId === identity.sessionId) return false;
+	return Object.entries(store.byPiSession).some(
+		([key, other]) => key !== piSessionKey && other.sessionId === identity.sessionId,
+	);
+}
+
 export function resolveCodexIdentityOnSessionStart(
 	event: SessionStartLike,
 	sessionManager: SessionManagerLike,
 	store: CodexIdentityStore,
+	options: ResolveIdentityOptions = {},
 ): CodexIdentityState {
 	const piSessionKey = sessionManager.getSessionId();
 	if (!piSessionKey) throw new Error("client-mimic: missing Pi session ID");
 	const known = Object.hasOwn(store.byPiSession, piSessionKey) ? store.byPiSession[piSessionKey] : undefined;
-	if (known) {
+	// An inherited record is replaced exactly once; the replacement persists as a root.
+	if (known && !(options.independent && inheritsParentIdentity(known, piSessionKey, store))) {
 		const { updatedAt: _, ...ids } = known;
 		return { ...ids, piSessionKey, turnId: uuidV7() };
 	}
 
 	const identity = createInitialIdentityState(piSessionKey);
-	const parentPath = sessionManager.getHeader()?.parentSession
-		?? (event.reason === "fork" ? event.previousSessionFile : undefined);
-	const parentKey = extractSessionIdFromPath(parentPath);
-	const parent = parentKey && parentKey !== piSessionKey && Object.hasOwn(store.byPiSession, parentKey)
-		? store.byPiSession[parentKey] : undefined;
-	if (parent) {
-		identity.sessionId = parent.sessionId;
-		identity.parentThreadId = parent.threadId;
+	if (!options.independent) {
+		const parentPath = sessionManager.getHeader()?.parentSession
+			?? (event.reason === "fork" ? event.previousSessionFile : undefined);
+		const parentKey = extractSessionIdFromPath(parentPath);
+		const parent = parentKey && parentKey !== piSessionKey && Object.hasOwn(store.byPiSession, parentKey)
+			? store.byPiSession[parentKey] : undefined;
+		if (parent) {
+			identity.sessionId = parent.sessionId;
+			identity.parentThreadId = parent.threadId;
+		}
 	}
 	// An absent parent record is not reconstructed from old Pi IDs.
 	persistIdentityState(store, identity);

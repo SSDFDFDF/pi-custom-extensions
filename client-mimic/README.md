@@ -27,6 +27,7 @@ index.ts                 # pi hooks + /mimic commands only
 config.ts                # profiles, global template load/save, resolveTemplate
 session-config.ts        # full per-Pi-conversation config snapshots + locked saves
 codex-identity.ts         # Codex session/thread/window/turn + store + body inject
+isolation.ts             # independent-identity policy published by session-rollover
 claude-identity.ts        # Claude session v4 + device_id
 claude-body.ts            # Claude metadata.user_id + billing system + beta merge
 fs-util.ts               # atomic write + exclusive lockfile
@@ -45,6 +46,7 @@ prompts/
 | module | responsibility |
 |--------|----------------|
 | `codex-identity.ts` | UUIDv7, tree resolve, window chain, locked store I/O, `ensureCodexIdentity` |
+| `isolation.ts` | Independent-identity policy: reads session-rollover's switch (file + bus), tracks live toggles |
 | `claude-identity.ts` / `claude-body.ts` | Claude session/device + body helpers |
 | `fs-util.ts` | Atomic write + cross-process lock (`.lock` via `O_EXCL`) |
 | `config.ts` | Profile schema, global default template, placeholder resolution |
@@ -183,6 +185,40 @@ Modeled on codex-rs `AgentControl` + `AutoCompactWindowIds` + Responses client h
 | Resume / reload / restart with a retained record | restore from store | restore | **reuse** last chain (no new window) |
 | `session_compact` | unchanged | unchanged | advance: prev←cur, new cur, number++ |
 | `/mimic reset-ids` | fresh UUIDv7 | = new session_id; detach old parent | fresh chain `#0` |
+
+#### Independent identities while session-rollover is enabled
+
+A gateway that meters a conversation by the client session id charges every
+inheriting child to its parent's quota, and a child rotation can drag the parent
+along. When **session-rollover** is enabled, client-mimic therefore stops
+inheriting: **every Pi conversation — root, fork, and subagent — owns a fully
+independent root identity**. `session_id`, `thread_id`, `window_id`,
+`installation_id`, `claude_session_id` and `device_id` are all fresh, and
+`parent_thread_id` is never set, so no `x-codex-parent-thread-id` is sent.
+
+The switch is read from two independent signals, because a subagent may run in
+another process than the session that enabled it:
+
+| signal | covers |
+|--------|--------|
+| `globalEnabled` in `session-rollover.config.json` | any process starting in this agent directory, with no event bus required |
+| the `SESSION_LIMIT_TOGGLE` bus event | a conversation that was already running when the switch flipped |
+
+Behavior details:
+
+- Only **identity** changes. The profile, version pins, prompts, `wrapProviders`
+  and the rest of the session configuration snapshot are untouched, and so is the
+  parent's identity — a child can never rotate its parent.
+- A conversation that already inherited detaches **exactly once**: on the next
+  `session_start`, or immediately when the switch turns on while it is running.
+  The replacement persists as a root, so later resumes restore it without
+  rotating again.
+- Turning the switch off never re-attaches anything. An independent root stays
+  independent.
+- Only the **global** switch enables this. `/rollover on` in one conversation is
+  session-scoped and does not affect other conversations' identities.
+- With the switch off, missing, or malformed, the historical parent inheritance
+  above applies unchanged.
 
 **Wire surface (codex and codex-lite profiles)**
 
