@@ -536,6 +536,9 @@ Use `{"mode":"file"}` without a path to load a prompt from the installed extensi
 `prompts/claude-code.md`. Other profiles require a path. An explicit path overrides
 the bundled prompt and can be absolute or relative to `~/.pi/agent`. Run the
 command again without a path to clear the override while keeping `apply`.
+Only an omitted `file` selects the bundled prompt. An empty, whitespace-only or
+non-string value leaves the original prompt unchanged and produces a warning.
+Status marks a runtime-resolved path as `bundled`; the path is not saved.
 
 ```
 /mimic prompt

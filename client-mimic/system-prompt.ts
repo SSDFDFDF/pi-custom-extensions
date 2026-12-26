@@ -87,8 +87,11 @@ export function applySystemPrompt(
 			return { prompt: neutralRewrite(basePrompt), note: "neutral kun/π identity" };
 
 		case "file": {
-			if (!spec.file) {
+			if (spec.file === undefined) {
 				return { prompt: basePrompt, warning: "systemPrompt.mode=file but no file configured; left prompt unchanged" };
+			}
+			if (typeof spec.file !== "string" || !spec.file.trim()) {
+				return { prompt: basePrompt, warning: "invalid systemPrompt.file: expected a non-empty path string; left prompt unchanged" };
 			}
 			const path = resolvePromptPath(spec.file);
 			if (!existsSync(path)) {

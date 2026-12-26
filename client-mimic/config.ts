@@ -439,8 +439,8 @@ function normalizeSystemPrompt(
 	const mode = typeof src.mode === "string" && modes.includes(src.mode) ? src.mode : fallback.mode;
 	const spec: SystemPromptSpec = { mode: mode as SystemPromptSpec["mode"] };
 	if (spec.mode === "file") {
-		const file = typeof src.file === "string" ? src.file : fallback.file;
-		if (file?.trim()) spec.file = file;
+		// Keep invalid overrides distinct from omission (including CLI undefined) across JSON snapshots.
+		if (src.file !== undefined) spec.file = typeof src.file === "string" && src.file.trim() ? src.file : "";
 		const apply = src.apply ?? fallback.apply ?? "replace";
 		spec.apply = apply === "prepend" || apply === "append" ? apply : "replace";
 	}
@@ -628,11 +628,21 @@ export function activeProfile(cfg: MimicConfig): MimicProfile | null {
 	return cfg.profiles[cfg.active] ?? null;
 }
 
+/** Source information belongs to the resolved prompt, not the saved config. */
+type ResolvedPrompt = SystemPromptSpec & { bundled?: boolean };
+
+function resolveBundledPrompt(spec: SystemPromptSpec, profileKey?: string): ResolvedPrompt {
+	if (spec.mode !== "file" || spec.file !== undefined || !profileKey) return spec;
+	const file = bundledPromptPath(profileKey);
+	return file ? { ...spec, file, bundled: true } : spec;
+}
+
 /** One-line human description of a SystemPromptSpec (e.g. for status output). */
-export function describeSystemPrompt(spec: SystemPromptSpec, profileKey?: string): string {
+export function describeSystemPrompt(spec: ResolvedPrompt, profileKey?: string): string {
 	if (spec.mode === "file") {
-		const path = spec.file ?? (profileKey && bundledPromptPath(profileKey));
-		return `file (${spec.apply ?? "replace"}: ${path ?? "<unset>"})`;
+		const { file, bundled } = resolveBundledPrompt(spec, profileKey);
+		const path = file === undefined ? "<unset>" : file || "<invalid>";
+		return `file (${spec.apply ?? "replace"}: ${bundled ? "bundled " : ""}${path})`;
 	}
 	return spec.mode;
 }
@@ -645,11 +655,12 @@ export function describeSystemPrompt(spec: SystemPromptSpec, profileKey?: string
 export function effectiveSystemPrompt(
 	cfg: MimicConfig,
 	profile = activeProfile(cfg),
-	profileKey = cfg.active,
-): SystemPromptSpec {
+	profileKey?: string,
+): ResolvedPrompt {
 	if (profile && profile.systemPrompt.mode !== "inherit") {
-		const spec = profile.systemPrompt;
-		return spec.mode === "file" && !spec.file ? { ...spec, file: bundledPromptPath(profileKey) } : spec;
+		// Legacy two-argument callers can pass a non-active profile. Never guess for a detached one.
+		const key = profileKey ?? Object.keys(cfg.profiles).find((k) => cfg.profiles[k] === profile);
+		return resolveBundledPrompt(profile.systemPrompt, key);
 	}
 	return cfg.systemPrompt.mode === "inherit" ? { mode: "off" } : cfg.systemPrompt;
 }

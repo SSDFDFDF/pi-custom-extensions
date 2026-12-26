@@ -1,7 +1,20 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { DEFAULT_PROFILES, normalizeConfig, resolveTemplate } from "./config.ts";
 import { rewriteHeaders } from "./headers.ts";
+import { effectiveSpec } from "./system-prompt.ts";
+
+test("two-argument effectiveSpec resolves the supplied profile, not the active one", () => {
+	const cfg = normalizeConfig({ active: "codex" });
+	const claude = cfg.profiles["claude-code"];
+	claude.systemPrompt = { mode: "file" };
+	const path = fileURLToPath(new URL("./prompts/claude-code.md", import.meta.url));
+	assert.equal(effectiveSpec(cfg, claude).file, path);
+	assert.equal(effectiveSpec(cfg, { ...claude }).file, undefined);
+	assert.equal(effectiveSpec(cfg, { ...claude }, "claude-code").file, path);
+	assert.deepEqual(claude.systemPrompt, { mode: "file" });
+});
 
 test("Antigravity profile resolves a CLI-shaped User-Agent without protocol body patches", () => {
 	const profile = normalizeConfig(undefined).profiles.antigravity;

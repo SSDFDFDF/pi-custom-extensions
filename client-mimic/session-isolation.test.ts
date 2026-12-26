@@ -3,6 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import clientMimic from "./index.ts";
 import { DEFAULT_PROFILES, loadConfig, saveConfig } from "./config.ts";
@@ -116,9 +117,31 @@ test("explicit defaults only seed new sessions; reset-config adopts defaults wit
 	});
 });
 
+const codexPromptPath = fileURLToPath(new URL("./prompts/codex.md", import.meta.url));
+
+function promptLine(report: string) {
+	return report.split("\n").find((line) => line.startsWith("system prompt: "));
+}
+
+test("invalid prompt files in global profiles and fallback survive seeding without replacing the prompt", async () => {
+	await isolated(async (dir) => {
+		for (const file of [42, null, "", "   "]) {
+			const systemPrompt = { mode: "file", file };
+			for (const config of [{ profiles: { codex: { systemPrompt } } }, { systemPrompt }]) {
+				writeFileSync(join(dir, "client-mimic.config.json"), JSON.stringify({ active: "codex", ...config }));
+				const a = instance(); a.start();
+				assert.equal(a.prompt("base"), "base");
+				assert.equal(a.notices.at(-1)!.level, "warning");
+				assert.match(a.notices.at(-1)!.text, /invalid systemPrompt\.file.*non-empty.*unchanged/);
+				a.stop();
+			}
+		}
+	});
+});
+
 test("pathless file prompts use the installed extension, not the agent directory", async () => {
 	await isolated(async (dir) => {
-		const codex = readFileSync(new URL("./prompts/codex.md", import.meta.url), "utf8");
+		const codex = readFileSync(codexPromptPath, "utf8");
 		const claude = readFileSync(new URL("./prompts/claude-code.md", import.meta.url), "utf8");
 		const a = instance(); a.start();
 		await a.command("defaults prompt codex file");
@@ -128,8 +151,10 @@ test("pathless file prompts use the installed extension, not the agent directory
 		const b = instance(); b.start("new");
 		assert.equal(b.prompt("base"), codex);
 		await b.command("prompt");
-		assert.match(b.notices.at(-1)!.text, /codex.md/);
-		assert.doesNotMatch(b.notices.at(-1)!.text, /<unset>/);
+		assert.equal(promptLine(b.notices.at(-1)!.text), `system prompt: global=off | effective=file (replace: bundled ${codexPromptPath})`);
+		await b.command(`prompt codex file ${codexPromptPath}`);
+		await b.command("status");
+		assert.equal(promptLine(b.notices.at(-1)!.text), `system prompt: global=off | effective=file (replace: ${codexPromptPath})`);
 
 		await a.command("use codex-lite");
 		await a.command("prompt codex-lite file");
@@ -153,12 +178,16 @@ test("a pathless file spec from JSON respects apply and the launch profile", asy
 			profiles: { codex: { systemPrompt: { mode: "file", apply: "append" } } },
 		}));
 		const a = instance(undefined, "codex"); a.start();
-		const codex = readFileSync(new URL("./prompts/codex.md", import.meta.url), "utf8");
+		const codex = readFileSync(codexPromptPath, "utf8");
 		assert.equal(a.prompt("base"), "base\n\n" + codex.trimStart());
+		await a.command("status");
+		assert.equal(promptLine(a.notices.at(-1)!.text), `system prompt: global=neutral | effective=file (append: bundled ${codexPromptPath})`);
+		assert.equal(a.config().active, "claude-code");
 		await a.command("prompt codex file missing.md");
 		assert.equal(a.prompt("base"), "base");
 		assert.match(a.notices.at(-1)!.text, /missing.md/);
 		await a.command("prompt codex file");
+		assert.deepEqual(a.config().profiles.codex.systemPrompt, { mode: "file", apply: "append" });
 		assert.equal(a.prompt("base"), "base\n\n" + codex.trimStart());
 		await a.command("prompt antigravity file");
 		assert.equal(a.notices.at(-1)!.level, "error");
