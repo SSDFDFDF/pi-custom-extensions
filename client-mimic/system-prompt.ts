@@ -23,7 +23,8 @@
 
 import { existsSync, readFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
-import { agentDir, type MimicConfig, type MimicProfile, type SystemPromptSpec } from "./config.ts";
+import { agentDir, type SystemPromptSpec } from "./config.ts";
+export { effectiveSystemPrompt as effectiveSpec } from "./config.ts";
 
 export interface PromptResolution {
 	prompt: string;
@@ -67,20 +68,6 @@ export function neutralRewrite(prompt: string): string {
 /** Resolve a possibly-relative prompt file path against the agent dir. */
 export function resolvePromptPath(file: string): string {
 	return isAbsolute(file) ? file : join(agentDir(), file);
-}
-
-/**
- * Pick the effective SystemPromptSpec: the active profile's spec wins unless it
- * is "inherit" (or absent), in which case the global default applies. When no
- * profile is active, the global default applies. A global "inherit" is treated
- * as "off".
- */
-export function effectiveSpec(cfg: MimicConfig, profile: MimicProfile | null): SystemPromptSpec {
-	if (profile && profile.systemPrompt.mode !== "inherit") {
-		return profile.systemPrompt;
-	}
-	const global = cfg.systemPrompt;
-	return global.mode === "inherit" ? { mode: "off" } : global;
 }
 
 /**

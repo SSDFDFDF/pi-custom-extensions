@@ -101,10 +101,9 @@ remain opt-in.
     └── packages/extension/  # index.ts contains Pi commands/tools wiring
 ```
 
-Example per-profile prompt files for `client-mimic`'s file mode live inside the
-repo at `client-mimic/prompts/` (`codex.md`, `claude-code.md`), so they back up
-and restore with the repo. Reference them from the config with a path relative
-to `~/.pi/agent`, e.g. `extensions/client-mimic/prompts/codex.md`.
+For `client-mimic`, set a profile's `systemPrompt` to `{"mode":"file"}` to use
+the bundled prompt from `client-mimic/prompts/`: `codex.md` for Codex and
+Codex Lite, `claude-code.md` for Claude Code. Set `file` only for a custom path.
 
 ## Not tracked
 

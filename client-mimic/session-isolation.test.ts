@@ -116,6 +116,57 @@ test("explicit defaults only seed new sessions; reset-config adopts defaults wit
 	});
 });
 
+test("pathless file prompts use the installed extension, not the agent directory", async () => {
+	await isolated(async (dir) => {
+		const codex = readFileSync(new URL("./prompts/codex.md", import.meta.url), "utf8");
+		const claude = readFileSync(new URL("./prompts/claude-code.md", import.meta.url), "utf8");
+		const a = instance(); a.start();
+		await a.command("defaults prompt codex file");
+		await a.command("defaults use codex");
+		assert.deepEqual(loadConfig().profiles.codex.systemPrompt, { mode: "file", apply: "replace" });
+		assert.equal(a.prompt("base"), "base");
+		const b = instance(); b.start("new");
+		assert.equal(b.prompt("base"), codex);
+		await b.command("prompt");
+		assert.match(b.notices.at(-1)!.text, /codex.md/);
+		assert.doesNotMatch(b.notices.at(-1)!.text, /<unset>/);
+
+		await a.command("use codex-lite");
+		await a.command("prompt codex-lite file");
+		assert.equal(a.prompt("base"), codex);
+		await a.command("use claude-code");
+		await a.command("prompt claude-code file");
+		assert.equal(a.prompt("base"), claude);
+		writeFileSync(join(dir, "My Prompt.md"), "custom");
+		await a.command("prompt claude-code file My Prompt.md");
+		assert.equal(a.prompt("base"), "custom");
+		await a.command("prompt claude-code file");
+		assert.equal(a.prompt("base"), claude);
+		a.stop(); b.stop();
+	});
+});
+
+test("a pathless file spec from JSON respects apply and the launch profile", async () => {
+	await isolated(async (dir) => {
+		writeFileSync(join(dir, "client-mimic.config.json"), JSON.stringify({
+			active: "claude-code",
+			profiles: { codex: { systemPrompt: { mode: "file", apply: "append" } } },
+		}));
+		const a = instance(undefined, "codex"); a.start();
+		const codex = readFileSync(new URL("./prompts/codex.md", import.meta.url), "utf8");
+		assert.equal(a.prompt("base"), "base\n\n" + codex.trimStart());
+		await a.command("prompt codex file missing.md");
+		assert.equal(a.prompt("base"), "base");
+		assert.match(a.notices.at(-1)!.text, /missing.md/);
+		await a.command("prompt codex file");
+		assert.equal(a.prompt("base"), "base\n\n" + codex.trimStart());
+		await a.command("prompt antigravity file");
+		assert.equal(a.notices.at(-1)!.level, "error");
+		assert.equal(a.config().profiles.antigravity.systemPrompt.mode, "inherit");
+		a.stop();
+	});
+});
+
 test("fork copies a custom-named parent's saved config once and ordinary /new uses defaults", async () => {
 	await isolated(async (dir) => {
 		const a = instance("custom-parent-id", "codex"); a.start();

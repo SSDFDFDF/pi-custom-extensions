@@ -62,7 +62,9 @@ import {
 import { applyCodexResponsesLite } from "./codex-lite.ts";
 import { createIsolationToggleTracker, rolloverGloballyEnabled } from "./isolation.ts";
 import {
+	bundledPromptPath,
 	DEFAULT_CONFIG,
+	describeSystemPrompt,
 	formatStatus,
 	loadConfig,
 	saveConfig,
@@ -577,7 +579,7 @@ export default function clientMimic(pi: ExtensionAPI) {
 		updateFooter(ctx);
 		// The session's fallback prompt is independent of its header switch.
 		const profile = effectiveProfile();
-		const spec = configReady ? effectiveSpec(cfg, profile) : { mode: "off" as const };
+		const spec = configReady ? effectiveSpec(cfg, profile, effectiveActive()) : { mode: "off" as const };
 		const result = applySystemPrompt(event.systemPrompt, spec);
 		if (result.warning && ctx.hasUI) {
 			ctx.ui.notify(`client-mimic: ${result.warning}`, "warning");
@@ -632,6 +634,7 @@ export default function clientMimic(pi: ExtensionAPI) {
 					"/mimic prompt            show session prompt settings",
 					"/mimic prompt <off|neutral>  set this session's fallback prompt",
 					"/mimic prompt <profile> <inherit|off|neutral|file> [path]  session profile prompt",
+					"  file without a path uses the bundled prompt for codex, codex-lite or claude-code.",
 					"/mimic update [name|all] refresh this session's npm-backed versions; Antigravity CLI is manual",
 					"/mimic defaults [status|use <profile>|on|off|prompt ...|update [name|all]|reset]  edit global template only",
 					"flag: --mimic <profile>  temporarily selects the startup conversation's profile in memory",
@@ -772,15 +775,19 @@ export default function clientMimic(pi: ExtensionAPI) {
 						const profileKey = tokens[0]; const mode = tokens[1];
 						if (!["inherit", "off", "neutral", "file"].includes(mode)) { ctx.ui.notify(`Usage: /mimic ${defaults ? "defaults " : ""}prompt ${profileKey} <inherit|off|neutral|file> [path]`, "error"); return; }
 						if (mode !== "file" && tokens.length > 2) { ctx.ui.notify("Only file prompt mode accepts a path.", "error"); return; }
+						const file = rest.slice(2).join(" ").trim();
+						if (mode === "file" && !file && !bundledPromptPath(profileKey)) {
+							ctx.ui.notify(`No bundled prompt for ${profileKey}. Specify a file path.`, "error"); return;
+						}
 						save((latest) => {
 							const prev = latest.profiles[profileKey];
 							if (!prev) throw new Error(`Profile "${profileKey}" no longer exists.`);
 							const spec: SystemPromptSpec = mode === "file"
-								? { mode: "file", file: rest.slice(2).join(" ").trim() || `extensions/client-mimic/prompts/${profileKey}.md`, apply: prev.systemPrompt.mode === "file" ? prev.systemPrompt.apply ?? "replace" : "replace" }
+								? { mode: "file", file: file || undefined, apply: prev.systemPrompt.apply ?? "replace" }
 								: { mode: mode as SystemPromptSpec["mode"] };
 							return { profiles: { ...latest.profiles, [profileKey]: { ...prev, systemPrompt: spec } } };
 						});
-						updated(); ctx.ui.notify(`client-mimic ${scope}: ${profileKey} prompt=${describeSpec(selected.profiles[profileKey].systemPrompt)}`, "info"); return;
+						updated(); ctx.ui.notify(`client-mimic ${scope}: ${profileKey} prompt=${describeSystemPrompt(selected.profiles[profileKey].systemPrompt, profileKey)}`, "info"); return;
 					}
 					if (!["off", "neutral"].includes(tokens[0]) || tokens.length !== 1) { ctx.ui.notify("Usage: /mimic prompt <off|neutral> or /mimic prompt <profile> <mode> [path]", "error"); return; }
 					save({ systemPrompt: { mode: tokens[0] as "off" | "neutral" } }); updated();
@@ -837,15 +844,7 @@ export default function clientMimic(pi: ExtensionAPI) {
 		lines.push(`resolved session_id: ${headerSessionId(profile)}`, identitySummary());
 		const varKeys = Object.keys(profile.templateVars);
 		if (varKeys.length) lines.push(`templateVars: ${JSON.stringify(profile.templateVars)}`);
-		lines.push(`systemPrompt: ${describeSpec(profile.systemPrompt)}`);
+		lines.push(`systemPrompt: ${describeSystemPrompt(profile.systemPrompt, key.toLowerCase())}`);
 		ctx.ui.notify(lines.join("\n"), "info");
 	}
-}
-
-/** One-line human description of a SystemPromptSpec. */
-function describeSpec(spec: { mode: string; file?: string; apply?: string }): string {
-	if (spec.mode === "file") {
-		return `file (${spec.apply ?? "replace"}: ${spec.file ?? "<unset>"})`;
-	}
-	return spec.mode;
 }

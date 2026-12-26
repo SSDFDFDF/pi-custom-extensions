@@ -102,14 +102,14 @@ export interface MimicProfile {
  * - mode "neutral": apply the neutral "kun / π" identity rewrite (the behavior
  *   of the standalone neutral-system-prompt extension), keeping pi's generated
  *   tool list, guidelines, skills, and context intact.
- * - mode "file": load text from `file` and combine it with pi's prompt per
+ * - mode "file": load `file` or the profile's bundled prompt and combine it with pi's prompt per
  *   `apply` (replace | prepend | append). Relative paths resolve against the
  *   agent dir (~/.pi/agent). Missing files fall back to leaving the prompt
  *   untouched (a warning is surfaced by the extension).
  */
 export interface SystemPromptSpec {
 	mode: "inherit" | "off" | "neutral" | "file";
-	/** Path to the prompt file when mode is "file". */
+	/** Optional override for the profile's bundled prompt. */
 	file?: string;
 	/** How a file prompt combines with pi's prompt. Default: "replace". */
 	apply?: "replace" | "prepend" | "append";
@@ -383,6 +383,13 @@ export function packageRootFromUrl(importMetaUrl: string): string {
 	return dirname(fileURLToPath(importMetaUrl));
 }
 
+/** Resolve bundled files at use time, never persisting an installation path. */
+export function bundledPromptPath(profileKey: string): string | undefined {
+	const name = profileKey === "codex-lite" ? "codex" : profileKey;
+	if (name !== "codex" && name !== "claude-code") return undefined;
+	return join(packageRootFromUrl(import.meta.url), "prompts", `${name}.md`);
+}
+
 export function agentDir(): string {
 	return process.env.PI_CODING_AGENT_DIR ?? join(process.env.HOME ?? ".", ".pi", "agent");
 }
@@ -432,7 +439,8 @@ function normalizeSystemPrompt(
 	const mode = typeof src.mode === "string" && modes.includes(src.mode) ? src.mode : fallback.mode;
 	const spec: SystemPromptSpec = { mode: mode as SystemPromptSpec["mode"] };
 	if (spec.mode === "file") {
-		spec.file = typeof src.file === "string" ? src.file : fallback.file;
+		const file = typeof src.file === "string" ? src.file : fallback.file;
+		if (file?.trim()) spec.file = file;
 		const apply = src.apply ?? fallback.apply ?? "replace";
 		spec.apply = apply === "prepend" || apply === "append" ? apply : "replace";
 	}
@@ -621,9 +629,10 @@ export function activeProfile(cfg: MimicConfig): MimicProfile | null {
 }
 
 /** One-line human description of a SystemPromptSpec (e.g. for status output). */
-export function describeSystemPrompt(spec: SystemPromptSpec): string {
+export function describeSystemPrompt(spec: SystemPromptSpec, profileKey?: string): string {
 	if (spec.mode === "file") {
-		return `file (${spec.apply ?? "replace"}: ${spec.file ?? "<unset>"})`;
+		const path = spec.file ?? (profileKey && bundledPromptPath(profileKey));
+		return `file (${spec.apply ?? "replace"}: ${path ?? "<unset>"})`;
 	}
 	return spec.mode;
 }
@@ -631,11 +640,17 @@ export function describeSystemPrompt(spec: SystemPromptSpec): string {
 /**
  * The system-prompt spec that actually takes effect, given the active profile:
  * a profile spec wins unless it is "inherit"; a global "inherit" resolves to
- * "off". Mirrors system-prompt.ts effectiveSpec so status output matches runtime.
+ * "off". The launch flag can temporarily override the saved profile.
  */
-export function effectiveSystemPrompt(cfg: MimicConfig): SystemPromptSpec {
-	const profile = activeProfile(cfg);
-	if (profile && profile.systemPrompt.mode !== "inherit") return profile.systemPrompt;
+export function effectiveSystemPrompt(
+	cfg: MimicConfig,
+	profile = activeProfile(cfg),
+	profileKey = cfg.active,
+): SystemPromptSpec {
+	if (profile && profile.systemPrompt.mode !== "inherit") {
+		const spec = profile.systemPrompt;
+		return spec.mode === "file" && !spec.file ? { ...spec, file: bundledPromptPath(profileKey) } : spec;
+	}
 	return cfg.systemPrompt.mode === "inherit" ? { mode: "off" } : cfg.systemPrompt;
 }
 
@@ -651,7 +666,7 @@ export function formatStatus(cfg: MimicConfig, configPath = defaultConfigPath())
 	for (const [key, p] of Object.entries(cfg.profiles)) {
 		const mark = key === cfg.active ? "*" : " ";
 		lines.push(
-			`  ${mark} ${key} — ${p.label} v${p.version}${p.npmPackage ? ` (npm: ${p.npmPackage})` : ""} [prompt: ${describeSystemPrompt(p.systemPrompt)}]`,
+			`  ${mark} ${key} — ${p.label} v${p.version}${p.npmPackage ? ` (npm: ${p.npmPackage})` : ""} [prompt: ${describeSystemPrompt(p.systemPrompt, key)}]`,
 		);
 	}
 	return lines.join("\n");

@@ -536,15 +536,19 @@ profile prompt applies.
 | `inherit` | (profile only) use this session's fallback |
 | `off` | leave pi's built-in prompt |
 | `neutral` | "kun / π" rewrite; keep tools/guidelines/skills/context |
-| `file` | load `file` with `apply`: `replace` \| `prepend` \| `append` |
+| `file` | load the bundled or specified file; `apply`: `replace` (default) \| `prepend` \| `append` |
 
-Seeds: `prompts/codex.md`, `prompts/claude-code.md` (paths relative to `~/.pi/agent`
-when referenced as `extensions/client-mimic/prompts/...`).
+Use `{"mode":"file"}` without a path to load a prompt from the installed extension:
+`codex` and `codex-lite` share `prompts/codex.md`; `claude-code` uses
+`prompts/claude-code.md`. Other profiles require a path. An explicit path overrides
+the bundled prompt and can be absolute or relative to `~/.pi/agent`. Run the
+command again without a path to clear the override while keeping `apply`.
 
 ```
 /mimic prompt
 /mimic prompt neutral
-/mimic prompt codex file
+/mimic prompt codex file           # bundled prompt for this session
+/mimic defaults prompt codex file  # bundled prompt for future sessions
 /mimic prompt codex inherit
 /mimic defaults prompt neutral   # future sessions only
 ```
@@ -697,7 +701,7 @@ A/B one field at a time. Common hard gates: non-empty Claude-shaped `system`,
 
 ### 4. Config footguns
 
-- `systemPrompt.file` is relative to the agent directory (`~/.pi/agent` by default).
+- Only explicit relative `systemPrompt.file` paths use the agent directory (`~/.pi/agent` by default).
 - Two versions: CLI → `version` / `/mimic update`; Stainless → `templateVars.stainless_version` (manual).
 - `anthropic-beta` is **merged** with pi’s betas (do not wipe thinking flags).
 - Global template edits and `defaults update` do not affect an existing session

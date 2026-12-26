@@ -336,6 +336,6 @@ test("file prompt arguments do not include the mode token", async () => {
 		assert.equal(cfg.profiles.codex.systemPrompt.file, "/tmp/My Prompt.md");
 		await h.command("prompt codex file");
 		cfg = loadSessionConfig(h.piId)!;
-		assert.equal(cfg.profiles.codex.systemPrompt.file, "extensions/client-mimic/prompts/codex.md");
+		assert.deepEqual(cfg.profiles.codex.systemPrompt, { mode: "file", apply: "replace" });
 	});
 });

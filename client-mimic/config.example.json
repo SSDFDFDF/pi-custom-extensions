@@ -12,9 +12,8 @@
     "codex": {
       "version": "0.173.0",
       "systemPrompt": {
-        "_comment": "Example: present a Codex-style prompt for this profile. Path is relative to ~/.pi/agent, so this resolves to the git-tracked seed file that restores with the repo. apply: replace | prepend | append.",
+        "_comment": "Omit file to use the bundled Codex prompt. Custom paths are absolute or relative to ~/.pi/agent. apply: replace | prepend | append.",
         "mode": "file",
-        "file": "extensions/client-mimic/prompts/codex.md",
         "apply": "replace"
       }
     },
@@ -23,7 +22,6 @@
       "_comment": "Use for Codex models whose metadata enables Responses Lite, such as gpt-5.6-sol. The built-in profile performs the body conversion; only prompt behavior is overridden here.",
       "systemPrompt": {
         "mode": "file",
-        "file": "extensions/client-mimic/prompts/codex.md",
         "apply": "replace"
       }
     },
@@ -36,7 +34,6 @@
       },
       "systemPrompt": {
         "mode": "file",
-        "file": "extensions/client-mimic/prompts/claude-code.md",
         "apply": "replace"
       }
     },
