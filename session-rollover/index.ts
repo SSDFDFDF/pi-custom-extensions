@@ -72,7 +72,7 @@ const DEFAULT_CONFIG: RolloverConfig = {
 	compactAtTokens: 240_000,
 	maxContinuations: 3,
 	continuePrompt:
-		"（系统提示：远端会话已更换，此前本会话的全部消息与上下文均完整保留。请从中断处继续当前任务，不要重复已经完成的步骤，也不要重新开头。）",
+		"提示：此前本会话的全部消息与上下文均完整保留。请从中断处继续当前任务，不要重复已经完成的步骤，也不要重新开头。",
 	notify: true,
 };
 

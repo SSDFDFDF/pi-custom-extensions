@@ -70,7 +70,7 @@ This session has reached its limit of 100 API calls. Start a new session to cont
   "callLimit": 100,
   "compactAtTokens": 240000,
   "maxContinuations": 3,
-  "continuePrompt": "（系统提示：远端会话已更换……）",
+  "continuePrompt": "提示：此前本会话的全部消息与上下文均完整保留。请从中断处继续当前任务，不要重复已经完成的步骤，也不要重新开头。",
   "notify": true
 }
 ```
