@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { beforeEach, test } from "node:test";
 import { createJiti } from "jiti";
-import { CALL, CONTEXT, PROVIDER, ROUND } from "./_errors.mjs";
+import { CALL, CONTEXT, EN_CALL, EN_CALL_MESSAGE, PROVIDER, ROUND } from "./_errors.mjs";
 
 const registry = Symbol.for("pi.client-mimic.rewrite-service-registry");
 let configPath;
@@ -153,6 +153,47 @@ test("unrelated real-world failures never rotate an identity", () => {
 		'relay API error (400): {"code":"invalid_request_error","message":"当前会话已达 100 轮上限，请稍后重试","type":"invalid_request_error"}',
 		'relay API error (400): {"code":"invalid_request_error","message":"当前会话已达 1000 轮上限，请新开会话继续","type":"invalid_request_error"}',
 	]) assert.equal(shared.matchSessionLimit(failure(errorMessage)), undefined, errorMessage);
+});
+
+test("recognize English session-limit bodies, including trailing kun-retry-nl text", () => {
+	const tagged = `${EN_CALL} [kun-retry-nl] provider returned error; treating no-limit mode (any error) as retryable.`;
+	assert.equal(shared.matchSessionLimit(failure(tagged)), "call-limit");
+	assert.equal(shared.matchSessionLimit(gatewayError(`${EN_CALL_MESSAGE}\n`)), "call-limit");
+	assert.equal(shared.matchSessionLimit(gatewayError("This session has reached its limit of 100 API calls. Start a new session to continue (Previously approved records are unaffected).")), "manual-limit");
+	assert.equal(shared.matchSessionLimit(failure(`429: ${EN_CALL}`)), "call-limit");
+	assert.equal(shared.matchSessionLimit(failure(EN_CALL, { provider: "pirten" })), "call-limit");
+	const nested = JSON.stringify({ error: { type: "invalid_request_error", message: EN_CALL_MESSAGE } });
+	assert.equal(shared.matchSessionLimit(failure(`openai API error (429): ${nested}`)), "call-limit");
+	for (const message of [
+		"This session has reached its limit of 100 API calls. Please start a new session to continue.",
+		"The current session reached the limit of 100 calls; open a new session to continue the conversation. (Earlier records are kept.)",
+		"Current session exceeded its limit of 100 API calls. Create a new session.",
+	]) assert.equal(shared.matchSessionLimit(gatewayError(message)), "manual-limit", message);
+	for (const message of [
+		"This session has reached its limit of 100 rounds. Start a new session to continue.",
+		"Current session exceeded 100 turns limit, please open a new session.",
+	]) assert.equal(shared.matchSessionLimit(gatewayError(message)), "round-limit", message);
+	for (const message of [
+		"This session's context is approaching the 250K limit. Start a new session to continue.",
+		"This session is approaching its 250K context limit. Please start a new session to continue.",
+		"This session has reached its context limit of 250K tokens. Please open a new session to continue.",
+	]) assert.equal(shared.matchSessionLimit(gatewayError(message)), "context-limit", message);
+});
+
+test("reject English non-session quotas, wrong numbers, missing instructions and retry alternatives", () => {
+	for (const message of [
+		"Your account has reached its limit of 100 API calls. Start a new session to continue.",
+		"Account limit of 100 API calls reached. Start a new session to continue.",
+		"This session has reached its limit of 1000 API calls. Start a new session to continue.",
+		"This session has reached its limit of 1 00 API calls. Start a new session to continue.",
+		"This session has not reached its limit of 100 API calls. Start a new session to continue.",
+		"This session has reached its limit of 100 API calls. Retry later.",
+		"This session has reached its limit of 100 API calls.",
+		"This session has reached its limit of 100 API calls. Start a new session or retry later.",
+		"This session has reached its limit of 100 API calls. Start a new session to continue or wait a minute.",
+		"This session has reached its limit of 250M context. Start a new session to continue.",
+		"Example: This session has reached its limit of 100 API calls. Start a new session to continue.",
+	]) assert.equal(shared.matchSessionLimit(gatewayError(message)), undefined, message);
 });
 
 test("a trailing retry hint still leaves the first complete body readable", () => {

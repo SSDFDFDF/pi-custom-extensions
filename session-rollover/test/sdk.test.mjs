@@ -5,7 +5,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { createJiti } from "jiti";
 import { assistant, bounded, deferred, model, offlineSdk } from "../../stream-tail-guard/test/_runtime.mjs";
-import { CALL, CONTEXT, PROVIDER, ROUND } from "./_errors.mjs";
+import { CALL, CONTEXT, EN_CALL, PROVIDER, ROUND } from "./_errors.mjs";
 
 const { canAbortRequest } = await createJiti(import.meta.url).import("../../shared/request-control.ts");
 const root = fileURLToPath(new URL("../../", import.meta.url));
@@ -229,6 +229,27 @@ test("offline Pi SDK: rotate → compact when reached → continue", async (t) =
 			assert.equal(p.noticesFor("session-rollover:").filter((n) => /远端会话已更换/.test(n.text)).length, 1);
 			assert.ok(p.turns().every((r) => r.control));
 			assert.equal(p.session.isIdle, true);
+		});
+
+		await t.test("English call limit with trailing nl tag is claimed before kun-retry; guard index " + at, async (st) => {
+			const p = await open(st, sdk, plugins);
+			await p.prompt("one");
+			await p.prompt("/rollover on");
+			const before = p.turns()[0];
+			const turnsBefore = p.turns().length;
+			const hinted = EN_CALL + " [kun-retry-nl] provider returned error; treating no-limit mode (any error) as retryable.";
+			p.fail(hinted);
+			await p.prompt("English session cap");
+			assert.equal(p.turns().length, turnsBefore + 2, "exactly one native retry");
+			assert.equal(p.retries().length, 1);
+			const after = p.turns().at(-1);
+			assert.notEqual(after.headers["session-id"], before.headers["session-id"]);
+			const failed = p.answers().find((m) => m.errorMessage?.startsWith(hinted));
+			assert.ok(failed, "original error kept");
+			assert.equal((failed.errorMessage.match(/\[kun-retry-nl\]/g) ?? []).length, 1, "kun-retry did not append another nl hint");
+			assert.ok(failed.errorMessage.includes("[session-rollover]"));
+			assert.equal(p.compactions().length, 0);
+			assert.equal(p.answers().at(-1).stopReason, "stop");
 		});
 
 		await t.test(`context limit: rotate before compaction, real summary, then continue; guard index ${at}`, async (st) => {

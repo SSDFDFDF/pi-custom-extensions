@@ -5,6 +5,7 @@
  *   1. 本会话累计调用已达 100 次上限
  *   2. 当前会话上下文已接近 250K 上限
  *   3. 当前会话已达 100 轮上限
+ *   4. 对应的英文文案（如 This session has reached its limit of 100 API calls...）
  *
  * session-rollover 负责处理上限；kun-retry 在 nl 模式下会把
  * 任何错误都当成可重试，于是用同一个远端会话反复重试（日志里连续 99 次）。
@@ -41,10 +42,36 @@ const ROUND_LIMIT = /^(?:当前|本|该)会话(?:累计)?(?:已达到?|已超过
 const CALL_LIMIT_PATTERN = /^(?:当前|本|该)会话(?:累计)?调用(?:次数)?(?:已达到?|已超过)100次的?上限$/u;
 const CONTEXT_LIMIT_PATTERN = /^(?:当前|本|该)会话的?上下文(?:已?接近|已达到?|已超过)250k(?:tokens?)?的?上限$/iu;
 
+// English counterparts of the same three gateway limits. Whole-clause anchored:
+// session subject + affirmative limit verb + exact 100 calls / 100 rounds / 250K,
+// followed by an explicit instruction to start a new session (never retry later).
+const EN_SUBJECT = String.raw`(?:(?:this|the)\s+(?:current\s+)?|current\s+)session`;
+const EN_VERB = String.raw`(?:has\s+(?:already\s+|now\s+)?)?(?:reached|exceeded|hit)`;
+const EN_APPROACH = String.raw`(?:is\s+(?:now\s+)?(?:approaching|near|close\s+to)|${EN_VERB})`;
+const EN_NEW_SESSION = String.raw`(?:please\s+|directly\s+)*(?:start|open|create)\s+(?:a\s+)?new\s+session(?:\s+to\s+continue(?:\s+(?:the\s+)?(?:task|conversation|work))?)?`;
+const EN_REASSURANCE = String.raw`(?:previously\s+approved\s+records\s+are\s+unaffected|previous(?:ly)?\s+(?:approved\s+)?(?:records|rounds?|messages?|history)\s+(?:are\s+)?(?:unaffected|preserved|retained))`;
+const EN_ROUND_LIMIT = new RegExp(String.raw`^${EN_SUBJECT}\s+${EN_VERB}\s+(?:its\s+|the\s+)?(?:limit\s+of\s+)?100[\s-]*(?:rounds?|turns?)(?:\s+(?:limit|cap))?$`, "i");
+const EN_CALL_PATTERN = new RegExp(String.raw`^${EN_SUBJECT}\s+${EN_VERB}\s+(?:its\s+|the\s+)?(?:limit\s+of\s+)?100[\s-]*(?:api[\s-]+)?calls?(?:\s+(?:limit|cap))?$`, "i");
+const EN_CONTEXT_PATTERN = new RegExp(String.raw`^${EN_SUBJECT}(?:'s)?\s+(?:context(?:\s+window)?\s+)?${EN_APPROACH}\s+(?:its\s+|the\s+)?(?:context\s+)?(?:limit\s+of\s+)?250\s*k(?:\s*tokens?)?(?:\s+context)?(?:\s+(?:limit|cap))?$`, "i");
+
 // Every recognized limit is handled by session-rollover. Only the exact call-limit message
 // keeps a compaction threshold; all other matches must compact before continuing.
 const CALL_LIMIT = "本会话累计调用已达 100 次上限，请新开会话继续（前面已合格记录不受影响）";
 const CONTEXT_LIMIT = "当前会话上下文已接近 250K 上限，请直接新开一个会话继续（此前已完成的轮次会自动保留计入通过率）";
+const EN_CALL_LIMIT_MESSAGE = "This session has reached its limit of 100 API calls. Start a new session to continue. Previously approved records are unaffected.";
+
+function matchEnglishLimit(text: string): SessionLimitKind | undefined {
+	const raw = text.trim().replace(/\s+/gu, " ");
+	// Drop an optional trailing reassurance note (parenthetical or sentence).
+	const note = new RegExp(String.raw`(?:\s*\(\s*|\s+)${EN_REASSURANCE}\s*\)?\.?$`, "iu").exec(raw);
+	const trimmed = note ? raw.slice(0, note.index).replace(/[.;\s]+$/u, "") : raw.replace(TRAILING_NOTE, "").trim();
+	const full = new RegExp(String.raw`^(.+?)[.,;:!]?\s+(${EN_NEW_SESSION})\.?$`, "iu").exec(trimmed);
+	if (!full) return;
+	const reason = full[1];
+	if (EN_ROUND_LIMIT.test(reason)) return "round-limit";
+	if (EN_CALL_PATTERN.test(reason)) return raw === EN_CALL_LIMIT_MESSAGE ? "call-limit" : "manual-limit";
+	if (EN_CONTEXT_PATTERN.test(reason)) return "context-limit";
+}
 
 /** End of the first complete JSON object, so a trailing retry hint cannot hide the body. */
 function endOfJsonObject(text: string): number | undefined {
@@ -156,10 +183,13 @@ export function matchSessionLimit(message: {
 	const main = text.trim().replace(TRAILING_NOTE, "");
 	if (/\d\s+\d/u.test(main)) return; // Never turn "1 00" into "100".
 	const reason = NEW_SESSION.exec(main.replace(/\s+/gu, ""))?.[1];
-	if (!reason) return;
-	if (ROUND_LIMIT.test(reason)) return "round-limit";
-	if (CALL_LIMIT_PATTERN.test(reason)) return text === CALL_LIMIT ? "call-limit" : "manual-limit";
-	if (CONTEXT_LIMIT_PATTERN.test(reason)) return text === CONTEXT_LIMIT ? "context-limit" : "manual-limit";
+	if (reason) {
+		if (ROUND_LIMIT.test(reason)) return "round-limit";
+		if (CALL_LIMIT_PATTERN.test(reason)) return text === CALL_LIMIT ? "call-limit" : "manual-limit";
+		if (CONTEXT_LIMIT_PATTERN.test(reason)) return text === CONTEXT_LIMIT ? "context-limit" : "manual-limit";
+		return;
+	}
+	return matchEnglishLimit(text);
 }
 
 const marked = new WeakSet<object>();

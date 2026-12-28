@@ -19,17 +19,20 @@
 
 - 消息是助手的失败（`role: assistant`、`stopReason: error`）
 - 错误文本里含一个完整的 JSON body，且它是 `invalid_request_error`（扁平 `{code, type, message}` 或标准嵌套 `{error: {type, message}}` 两种形状都支持）
-- body 里的 `message` 同时包含明确的会话上限和新开会话指令，整句匹配。支持 `本/当前/该会话`、`已达/已达到/已超过`、`请新开会话/请开启新会话` 等不同写法，允许空白、换行、中英文标点和末尾括号说明变化。例如：
+- body 里的 `message` 同时包含明确的会话上限和新开会话指令，整句匹配。中文支持 `本/当前/该会话`、`已达/已达到/已超过`、`请新开会话/请开启新会话` 等不同写法；同时支持对应的英文文案（`This session has reached its limit of 100 API calls. Start a new session to continue. ...` 及 `rounds`/`turns`、`250K context` 等价表达）。允许空白、换行、中英文标点和末尾说明变化。例如：
 
 ```
 当前会话已达 100 轮上限，请新开会话继续（前面已完成对话不受影响）
 本会话累计调用已达 100 次上限，请新开会话继续（前面已合格记录不受影响）
 当前会话上下文已接近 250K 上限，请直接新开一个会话继续（此前已完成的轮次会自动保留计入通过率）
+This session has reached its limit of 100 API calls. Start a new session to continue. Previously approved records are unaffected.
 ```
+
+标准英文调用上限提示（仅空白差异）与中文标准调用上限提示一样按 `call-limit` 处理：达到本地 `callLimit` 或 `compactAtTokens` 时先压缩再接续，未达到时轮换标识后交给 Pi 原生重试一次。其他英文措辞变体与中文变体一样归为 `manual-limit`，轮换后直接压缩接续。
 
 因为 Pi 对不同 API 的失败格式化方式不同（`<标签> API error (<状态>): <body>`、`<状态>: <body>`，或 SDK 已把 body 折进 message 的无前缀形式），前缀形状不做任何假设：跳过 `{retry}` 这类简单占位符后，只解析第一个候选对象，忽略后面追加的重试提示。外层 JSON 损坏时不会继续尝试解析内层对象。
 
-仍会被拒绝的情况：其他数字或单位（如 `1000 轮`、`250M`）、否定陈述、账号配额而非会话上限、仅要求稍后重试、`code`/`type` 不是 `invalid_request_error`、嵌套 `error.code` 非空且不等于 `invalid_request_error`、数组包裹的 body、JSON 损坏、以及没有 JSON body 的纯文本。
+仍会被拒绝的情况：其他数字或单位（如 `1000 轮`、`250M`、`1000 API calls`）、否定陈述、账号配额而非会话上限（如 `Your account has reached...`）、仅要求稍后重试或附带 `or retry later` 等备选分支、`code`/`type` 不是 `invalid_request_error`、嵌套 `error.code` 非空且不等于 `invalid_request_error`、数组包裹的 body、JSON 损坏、以及没有 JSON body 的纯文本。
 
 数字和单位仍限定为 `100 轮`、`100 次` 或 `250K`（不区分 K 的大小写）。
 
