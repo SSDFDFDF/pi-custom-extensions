@@ -3,10 +3,11 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
 	countByStatus,
-	formatTaskLine,
+	formatTaskBody,
 	getActiveBoard,
-	statusMark,
+	TASK_STATUSES,
 	tasksInScope,
+	type BoardDetails,
 	type BteConfig,
 	type BteState,
 	type Task,
@@ -19,110 +20,87 @@ import {
  */
 export const PI_MAX_WIDGET_LINES = 10;
 
+type Theme = ExtensionContext["ui"]["theme"];
+const styles = {
+	pending: { mark: "○", color: "muted", label: "待办" },
+	in_progress: { mark: "●", color: "accent", label: "进行" },
+	completed: { mark: "●", color: "success", label: "完成" },
+	cancelled: { mark: "○", color: "dim", label: "取消" },
+} as const;
+
+/** Pi Web 0.22 reports TUI mode but drops ANSI strikethrough in widgets and notices. */
+const piWeb = Symbol.for("@agegr/pi-web/session-liveness/v1");
+
+function paintTask(status: TaskStatus, text: string, theme?: Theme, id = ""): string {
+	const { mark, color, label } = styles[status];
+	if (status === "completed" || status === "cancelled") {
+		const struck = piWeb in globalThis ? text : theme?.strikethrough?.(text) ?? text;
+		text = struck === text ? `${text} (${label})` : struck;
+	}
+	if (!theme) return `${mark} ${id}${text}`;
+	return `${theme.fg(color, mark)} ${id}${theme.fg(color, text)}`;
+}
+
+export function formatUiTaskList(
+	tasks: Task[],
+	options?: { includeBoard?: boolean; includeActiveForm?: boolean; theme?: Theme },
+): string {
+	if (!tasks.length) return "无任务";
+	const { theme, ...fields } = options ?? {};
+	return tasks.map((task) => paintTask(task.status, formatTaskBody(task, { ...fields, includeDeps: true }), theme)).join("\n");
+}
+
 export interface WidgetTaskSelection {
 	shown: Task[];
 	hidden: Task[];
-	hiddenOpen: number;
-	hiddenDone: number;
-	hiddenCancelled: number;
-}
-
-function isFinished(status: TaskStatus): boolean {
-	return status === "completed" || status === "cancelled";
 }
 
 function compareId(a: string, b: string): number {
 	return a.localeCompare(b, undefined, { numeric: true });
 }
 
-function countHidden(hidden: Task[]): Pick<
-	WidgetTaskSelection,
-	"hiddenOpen" | "hiddenDone" | "hiddenCancelled"
-> {
-	let hiddenOpen = 0;
-	let hiddenDone = 0;
-	let hiddenCancelled = 0;
-	for (const t of hidden) {
-		if (t.status === "completed") hiddenDone += 1;
-		else if (t.status === "cancelled") hiddenCancelled += 1;
-		else hiddenOpen += 1;
-	}
-	return { hiddenOpen, hiddenDone, hiddenCancelled };
-}
-
 function truncateTitle(title: string, max: number): string {
-	const t = title.trim();
+	const t = title.trim().replace(/[\r\n]+/g, " ");
 	if (t.length <= max) return t;
 	return max <= 1 ? "…" : `${t.slice(0, max - 1)}…`;
 }
 
-/**
- * One-line board chrome (0–1 of the 10 lines).
- * Multi-board: `board: b1 Title · +N boards` (never a second header line).
- */
+/** The board title belongs above the list, not in the shared footer. */
 export function formatBoardHeaderPlain(state: BteState): string | undefined {
+	if (!state.boards.length) return undefined;
 	const active = getActiveBoard(state);
-	const n = state.boards.length;
-
-	if (active) {
-		const others = n - 1;
-		const title = truncateTitle(active.title, others > 0 ? 28 : 40);
-		const base = `board: ${active.id} ${title}`;
-		return others > 0
-			? `${base} · +${others} board${others === 1 ? "" : "s"}`
-			: base;
-	}
-	if (n > 0) {
-		return n === 1
-			? "board: standalone · 1 board"
-			: `board: standalone · ${n} boards`;
-	}
-	return undefined;
+	const others = state.boards.length - (active ? 1 : 0);
+	const title = active ? `${active.id} ${truncateTitle(active.title, others ? 28 : 40)}` : "独立";
+	return others ? `${title} (+${others})` : title;
 }
 
 /**
  * Task pick for a line budget (tasks + optional footer only).
  * - fits → show all, normal order
- * - over → keep open (order), squeeze finished (small ids first), then open tail
+ * - over → keep active first, then pending, then finished (large ids first)
+ * - display the selected rows in their original order
  */
 export function selectWidgetTasks(
 	tasks: Task[],
 	capacity: number,
 ): WidgetTaskSelection {
 	const ordered = [...tasks];
-	if (capacity <= 0 || ordered.length === 0) {
-		return { shown: [], hidden: ordered, ...countHidden(ordered) };
-	}
-	if (ordered.length <= capacity) {
-		return {
-			shown: ordered,
-			hidden: [],
-			hiddenOpen: 0,
-			hiddenDone: 0,
-			hiddenCancelled: 0,
-		};
-	}
+	if (capacity <= 0) return { shown: [], hidden: ordered };
+	if (ordered.length <= capacity) return { shown: ordered, hidden: [] };
 
 	const slots = Math.max(0, capacity - 1);
-	const open = ordered.filter((t) => !isFinished(t.status));
-	const finished = ordered.filter((t) => isFinished(t.status));
-
-	let shownIds: Set<string>;
-	if (open.length <= slots) {
-		const keepFinished = [...finished]
-			.sort((a, b) => compareId(b.id, a.id))
-			.slice(0, slots - open.length);
-		shownIds = new Set([
-			...open.map((t) => t.id),
-			...keepFinished.map((t) => t.id),
-		]);
-	} else {
-		shownIds = new Set(open.slice(0, slots).map((t) => t.id));
+	const priority = [
+		...ordered.filter((t) => t.status === "in_progress"),
+		...ordered.filter((t) => t.status === "pending"),
+	];
+	if (priority.length < slots) {
+		const finished = ordered.filter((t) => t.status === "completed" || t.status === "cancelled");
+		priority.push(...finished.sort((a, b) => compareId(b.id, a.id)).slice(0, slots - priority.length));
 	}
-
-	const shown = ordered.filter((t) => shownIds.has(t.id));
-	const hidden = ordered.filter((t) => !shownIds.has(t.id));
-	return { shown, hidden, ...countHidden(hidden) };
+	const visible = new Set(priority.slice(0, slots));
+	const shown = ordered.filter((t) => visible.has(t));
+	const hidden = ordered.filter((t) => !visible.has(t));
+	return { shown, hidden };
 }
 
 /** Lines left for tasks + footer after optional board header. */
@@ -130,24 +108,12 @@ export function widgetTaskCapacity(hasHeader: boolean): number {
 	return Math.max(0, PI_MAX_WIDGET_LINES - (hasHeader ? 1 : 0));
 }
 
-/** Display-only hide footer (not “more work”). */
+/** The ellipsis counts omitted rows, not additional work. */
 export function formatWidgetMoreLine(sel: WidgetTaskSelection): string {
-	const n = sel.hidden.length;
-	if (n <= 0) return "";
-
-	if (sel.hiddenOpen === 0) {
-		const bits: string[] = [];
-		if (sel.hiddenDone > 0) bits.push(`${sel.hiddenDone} done`);
-		if (sel.hiddenCancelled > 0) bits.push(`${sel.hiddenCancelled} cancelled`);
-		return `… ${bits.join(" · ")} not shown`;
-	}
-	if (sel.hiddenOpen === n) {
-		return `… ${sel.hiddenOpen} open not shown`;
-	}
-	const bits: string[] = [`${sel.hiddenOpen} open`];
-	if (sel.hiddenDone > 0) bits.push(`${sel.hiddenDone} done`);
-	if (sel.hiddenCancelled > 0) bits.push(`${sel.hiddenCancelled} cancelled`);
-	return `… not shown: ${bits.join(" · ")}`;
+	if (!sel.hidden.length) return "";
+	const counts = countByStatus(sel.hidden);
+	const bits = TASK_STATUSES.filter((s) => counts[s]).map((s) => `${styles[s].label}${counts[s]}`);
+	return `… ${bits.join(" ")}`;
 }
 
 /** Plan header + selection under Pi's budget. */
@@ -166,31 +132,26 @@ export function planWidgetLayout(
 	return { headerPlain, selection };
 }
 
-function paintTaskLine(
-	task: Task,
-	theme: { fg: (c: string, t: string) => string; strikethrough: (t: string) => string },
-): string {
-	const mark = statusMark(task.status);
-	const title =
-		task.status === "in_progress" && task.activeForm
-			? task.activeForm
-			: task.subject;
-	const idBit = theme.fg("dim", task.id) + " ";
-	if (task.status === "completed") {
-		return (
-			theme.fg("success", mark) +
-			" " +
-			idBit +
-			theme.fg("muted", theme.strikethrough(title))
-		);
-	}
-	if (task.status === "in_progress") {
-		return theme.fg("accent", mark) + " " + idBit + theme.fg("text", title);
-	}
-	if (task.status === "cancelled") {
-		return theme.fg("dim", mark) + " " + idBit + theme.fg("dim", title);
-	}
-	return theme.fg("muted", mark) + " " + idBit + theme.fg("text", title);
+/** Keep completed/total in the same position through the final update. */
+function progress(tasks: Task[]) {
+	const { pending, in_progress: active, completed, cancelled } = countByStatus(tasks);
+	const open = active + pending > 0;
+	const done = completed > 0 && completed === tasks.length;
+	const parts = [tasks.length ? `${completed}/${tasks.length}` : "空"];
+	if (active) parts.push(`${styles.in_progress.mark}${active}`);
+	if (cancelled) parts.push(`${styles.cancelled.label}${cancelled}`);
+	const color = active ? "accent" : done ? "success" : open ? "muted" : "dim";
+	return { open, text: parts.join(" "), color } as const;
+}
+
+/** Render the affected rows from this result, never from a later store snapshot. */
+export function formatUpdateSummary(details: BoardDetails, expanded: boolean, theme?: Theme): string {
+	const changes = [
+		...(details.deletedIds ?? []).map((id) => `删除 ${id}`),
+		...(details.focusTasks ?? []).map((t) => paintTask(t.status, t.id, theme)),
+	];
+	if (!expanded && changes.length > 3) changes.splice(3, changes.length, `+${changes.length - 3}`);
+	return changes.join(" · ");
 }
 
 export function refreshUi(
@@ -206,48 +167,26 @@ export function refreshUi(
 
 	const theme = ctx.ui.theme;
 	const tasks = tasksInScope(state);
-	const counts = countByStatus(tasks);
-	const total = tasks.length;
-	const active = getActiveBoard(state);
-	const boardCount = state.boards.length;
-
-	if (total === 0 && boardCount === 0) {
-		ctx.ui.setStatus("bte", undefined);
+	const { open, text, color } = progress(tasks);
+	const scope = state.boards.length ? `${state.activeBoardId ?? "独立"} ` : "";
+	const elsewhere = !tasks.length && state.tasks.length ? ` +${state.tasks.length}` : "";
+	const footer = !scope && !tasks.length ? "无任务" : `${scope}${text}${elsewhere}`;
+	ctx.ui.setStatus("bte", theme.fg(color, footer));
+	if (!open) {
 		ctx.ui.setWidget("bte", undefined);
 		return;
 	}
 
-	const color =
-		counts.in_progress > 0
-			? "accent"
-			: total > 0 && counts.completed + counts.cancelled === total
-				? "success"
-				: "muted";
-	const boardBit = active
-		? theme.fg("muted", ` ${active.id}`)
-		: boardCount > 0
-			? theme.fg("dim", " —")
-			: "";
-	ctx.ui.setStatus(
-		"bte",
-		theme.fg(color, "◈") +
-			boardBit +
-			theme.fg("muted", ` ${counts.completed}/${total || 0}`) +
-			(counts.in_progress ? theme.fg("accent", ` ~${counts.in_progress}`) : "") +
-			(boardCount > 1 ? theme.fg("dim", ` [${boardCount}b]`) : ""),
-	);
-
 	const { headerPlain, selection } = planWidgetLayout(state, tasks);
 	const lines: string[] = [];
 	if (headerPlain) {
-		lines.push(
-			headerPlain.startsWith("board: standalone")
-				? theme.fg("dim", headerPlain)
-				: theme.fg("muted", headerPlain),
-		);
+		lines.push(theme.fg(state.activeBoardId ? "muted" : "dim", headerPlain));
 	}
+	const idWidth = Math.max(0, ...selection.shown.map((t) => t.id.length));
 	for (const t of selection.shown) {
-		lines.push(paintTaskLine(t, theme));
+		const label = t.status === "in_progress" && t.activeForm ? t.activeForm : t.subject;
+		const id = theme.fg("dim", t.id.padEnd(idWidth)) + " ";
+		lines.push(paintTask(t.status, label.replace(/[\r\n]+/g, " "), theme, id));
 	}
 	if (selection.hidden.length > 0) {
 		lines.push(theme.fg("dim", formatWidgetMoreLine(selection)));
@@ -258,24 +197,29 @@ export function refreshUi(
 	ctx.ui.setWidget("bte", capped.length ? capped : undefined);
 }
 
-export function formatStatusText(state: BteState): string {
+/** Human-facing overview only. The board tool keeps its original wire format. */
+export function formatBoardOverview(state: BteState): string {
+	if (!state.boards.length) return "No boards";
+	const groups = new Map<string | undefined, Task[]>();
+	for (const task of state.tasks) {
+		const group = groups.get(task.boardId);
+		if (group) group.push(task);
+		else groups.set(task.boardId, [task]);
+	}
+	const row = (id: string | undefined, name: string) => {
+		const mark = id === state.activeBoardId ? "*" : " ";
+		return `${mark} ${name}  ${progress(groups.get(id) ?? []).text}`;
+	};
+	const lines = state.boards.map((b) => row(b.id, `${b.id}: ${b.title.replace(/[\r\n]+/g, " ")}`));
+	if (!state.activeBoardId || groups.has(undefined)) lines.push(row(undefined, "独立"));
+	return lines.join("\n");
+}
+
+export function formatStatusText(state: BteState, theme?: Theme): string {
+	if (!state.boards.length && !state.tasks.length) return "无任务";
 	const active = getActiveBoard(state);
 	const scoped = tasksInScope(state);
-	const counts = countByStatus(scoped);
-	const lines = [
-		`boards: ${state.boards.length}` +
-			(active ? ` active=${active.id} (${active.title})` : " active=(none)"),
-		`tasks in scope: ${scoped.length} (done=${counts.completed} active=${counts.in_progress} pending=${counts.pending} cancelled=${counts.cancelled}) total=${state.tasks.length}`,
-	];
-	if (state.boards.length) {
-		lines.push("");
-		lines.push("Boards:");
-		for (const b of state.boards) {
-			const n = state.tasks.filter((t) => t.boardId === b.id).length;
-			const mark = b.id === state.activeBoardId ? "*" : " ";
-			lines.push(`${mark} ${b.id}: ${b.title} (${n} tasks)`);
-		}
-	}
+	const lines = [state.boards.length ? formatBoardOverview(state) : progress(scoped).text];
 
 	if (active?.doc) {
 		lines.push(
@@ -285,16 +229,10 @@ export function formatStatusText(state: BteState): string {
 
 	if (scoped.length) {
 		lines.push("");
-		lines.push(active ? `Tasks (${active.id}):` : "Standalone tasks:");
-		for (const task of scoped) {
-			lines.push(
-				formatTaskLine(task, {
-					includeId: true,
-					includeDeps: true,
-					includeActiveForm: true,
-				}),
-			);
+		if (state.boards.length > 1 || state.tasks.length > scoped.length) {
+			lines.push(active ? `${active.id}:` : "独立:");
 		}
+		lines.push(formatUiTaskList(scoped, { includeActiveForm: true, theme }));
 	}
 	return lines.join("\n");
 }

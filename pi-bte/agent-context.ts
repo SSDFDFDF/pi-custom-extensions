@@ -17,11 +17,6 @@ export function renderAgentContext(state: BteState): string {
 
 	if (state.boards.length === 0 && state.tasks.length === 0) return "";
 
-	lines.push("[TASK BOARD]");
-	lines.push(
-		"task: create items[{subject,…}] (+ boardId); update items[{taskId,…}] (item.boardId moves); get taskIds; list/clear (optional boardId).",
-	);
-
 	if (state.boards.length > 0) {
 		const bits = state.boards.map((b) => {
 			const n = state.tasks.filter((t) => t.boardId === b.id).length;
@@ -38,11 +33,7 @@ export function renderAgentContext(state: BteState): string {
 		const other = state.tasks.filter(
 			(t) => t.boardId && t.boardId !== state.activeBoardId,
 		).length;
-		if (other > 0 || standalone.length > 0) {
-			lines.push(
-				`Other scopes not expanded — task list boardId="*" (${other} in other boards, ${standalone.length} standalone).`,
-			);
-		}
+		if (other > 0) lines.push(`${other} task(s) in other boards.`);
 		const foreign = state.tasks.filter(
 			(t) =>
 				t.status === "in_progress" &&

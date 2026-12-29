@@ -1,6 +1,16 @@
 /** Shared types for pi-bte (clean model, no legacy names). */
 
-export type TaskStatus = "pending" | "in_progress" | "completed" | "cancelled";
+export const TASK_STATUSES = ["pending", "in_progress", "completed", "cancelled"] as const;
+export type TaskStatus = (typeof TASK_STATUSES)[number];
+
+/** Wire names map to the existing session detail actions. */
+export const TASK_TOOLS = {
+	create_tasks: "create",
+	update_tasks: "update",
+	get_tasks: "get",
+	list_tasks: "list",
+	clear_tasks: "clear",
+} as const;
 
 export interface Task {
 	id: string;
@@ -74,6 +84,8 @@ export interface BoardDetails {
 	nextBoardSeq: number;
 	doc?: BoardDoc;
 	changedIds?: string[];
+	deletedIds?: string[];
+	explanation?: string;
 	error?: string;
 }
 
@@ -146,34 +158,55 @@ export function statusMark(status: TaskStatus): string {
 	return "[ ]";
 }
 
-export function formatTaskLine(
+export function formatTaskBody(
 	task: Task,
-	options?: { includeId?: boolean; includeDeps?: boolean; includeActiveForm?: boolean },
+	options?: {
+		includeId?: boolean;
+		includeDeps?: boolean;
+		includeActiveForm?: boolean;
+		includeBoard?: boolean;
+	},
 ): string {
 	const includeId = options?.includeId !== false;
 	const includeDeps = options?.includeDeps === true;
 	const includeActiveForm = options?.includeActiveForm === true;
-	const mark = statusMark(task.status);
 	const title =
 		includeActiveForm && task.status === "in_progress" && task.activeForm
 			? `${task.subject} (${task.activeForm})`
 			: task.subject;
-	let line = includeId ? `${mark} ${task.id}: ${title}` : `${mark} ${title}`;
+	const scope = options?.includeBoard ? `@${task.boardId ?? "standalone"}` : "";
+	let line = includeId ? `${task.id}${scope}: ${title}` : title;
 	if (includeDeps) {
 		const parts: string[] = [];
-		if (task.blockedBy?.length) parts.push(`blockedBy=${task.blockedBy.join(",")}`);
+		if (task.blockedBy?.length) parts.push(`depends_on=${task.blockedBy.join(",")}`);
 		if (task.blocks?.length) parts.push(`blocks=${task.blocks.join(",")}`);
 		if (parts.length) line += ` [${parts.join(" ")}]`;
 	}
 	return line;
 }
 
+export function formatTaskLine(task: Task, options?: Parameters<typeof formatTaskBody>[1]): string {
+	return `${statusMark(task.status)} ${formatTaskBody(task, options)}`;
+}
+
 export function formatTaskList(
 	tasks: Task[],
-	options?: { includeId?: boolean; includeDeps?: boolean; includeActiveForm?: boolean },
+	options?: Parameters<typeof formatTaskLine>[1],
 ): string {
 	if (tasks.length === 0) return "(no tasks)";
 	return tasks.map((task) => formatTaskLine(task, options)).join("\n");
+}
+
+export function formatBoardList(boards: Array<Board & { active: boolean; taskCount: number }>): string {
+	return boards.map((b) =>
+		`${b.active ? "*" : " "} ${b.id}: ${b.title} (${b.taskCount} tasks)`,
+	).join("\n") || "No boards";
+}
+
+export function formatBoardDoc(board?: Board): string {
+	if (!board) return "No board selected.";
+	if (!board.doc) return `No document on ${board.id}.`;
+	return `# ${board.doc.title ?? board.title}\n\n${board.doc.body}`;
 }
 
 export function countByStatus(tasks: Task[]): Record<TaskStatus, number> {
@@ -187,15 +220,8 @@ export function countByStatus(tasks: Task[]): Record<TaskStatus, number> {
 	return counts;
 }
 
-export const TASK_STATUSES: TaskStatus[] = [
-	"pending",
-	"in_progress",
-	"completed",
-	"cancelled",
-];
-
 export function isTaskStatus(value: unknown): value is TaskStatus {
-	return typeof value === "string" && (TASK_STATUSES as string[]).includes(value);
+	return typeof value === "string" && (TASK_STATUSES as readonly string[]).includes(value);
 }
 
 /**

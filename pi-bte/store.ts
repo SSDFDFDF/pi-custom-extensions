@@ -12,6 +12,7 @@ import {
 	type Task,
 	type TaskStatus,
 	BTE_STATE_ENTRY,
+	TASK_TOOLS,
 	cloneBoard,
 	cloneState,
 	cloneTask,
@@ -22,21 +23,21 @@ import {
 	tasksInScope,
 } from "./types.ts";
 import {
+	type TaskUpdateItem,
 	applyTaskPatch,
 	coerceState,
 	deleteTaskFromWorking,
 	normalizeIdList,
 	normalizeSequence,
 	normalizeState,
-	pruneIds,
-	repairInProgressForScope,
 	validateDependencyIds,
 	validateUpdateBatch,
 } from "./store-helpers.ts";
 
 type PersistFn = (customType: string, data: unknown) => void;
 
-const BOARD_TOOL_NAMES = new Set(["board", "task", "board_doc"]);
+// Read old task results on branch replay, but never register the legacy tool.
+const BOARD_TOOL_NAMES = new Set(["board", "task", "board_doc", ...Object.keys(TASK_TOOLS)]);
 
 export class BteStore {
 	private state: BteState = emptyState();
@@ -137,7 +138,6 @@ export class BteStore {
 					t.updatedAt = Date.now();
 				}
 			}
-			repairInProgressForScope(this.state.tasks, undefined);
 		}
 
 		this.state.boards.splice(idx, 1);
@@ -157,7 +157,7 @@ export class BteStore {
 		if (!id) {
 			return {
 				ok: false,
-				error: "No board selected. Create/switch a board or pass boardId.",
+				error: "No board selected. Create/switch a board or pass board_id.",
 			};
 		}
 		const board = getBoard(this.state, id);
@@ -190,7 +190,7 @@ export class BteStore {
 	}): { ok: true; tasks: Task[] } | { ok: false; error: string } {
 		const items = input.items ?? [];
 		if (!items.length) {
-			return { ok: false, error: "items must be non-empty" };
+			return { ok: false, error: "tasks must be non-empty" };
 		}
 
 		const boardId = this.resolveAssociation(input.boardId);
@@ -204,16 +204,18 @@ export class BteStore {
 
 		const now = Date.now();
 		const created: Task[] = [];
+		// Reserve IDs locally. A rejected batch must not advance the sequence.
+		let nextId = normalizeSequence(this.state.nextTaskSeq, this.state.tasks);
 
 		for (let i = 0; i < items.length; i++) {
 			const raw = items[i];
 			const subject = raw.subject?.trim();
 			if (!subject) {
-				return { ok: false, error: `items[${i}]: subject is required` };
+				return { ok: false, error: `tasks[${i}]: title is required` };
 			}
 			const status = raw.status ?? "pending";
 			if (!isTaskStatus(status)) {
-				return { ok: false, error: `items[${i}]: invalid status: ${status}` };
+				return { ok: false, error: `tasks[${i}]: invalid status: ${status}` };
 			}
 			const blocks = normalizeIdList(raw.blocks);
 			const blockedBy = normalizeIdList(raw.blockedBy);
@@ -222,10 +224,10 @@ export class BteStore {
 				knownIds,
 			);
 			if (dependencyError) {
-				return { ok: false, error: `items[${i}]: ${dependencyError}` };
+				return { ok: false, error: `tasks[${i}]: ${dependencyError}` };
 			}
 			created.push({
-				id: this.allocTaskId(),
+				id: `t${nextId++}`,
 				subject,
 				description: raw.description?.trim() || undefined,
 				status,
@@ -239,6 +241,7 @@ export class BteStore {
 			});
 		}
 
+		this.state.nextTaskSeq = nextId;
 		this.state.tasks.push(...created);
 		this.touch();
 		this.persist();
@@ -251,10 +254,10 @@ export class BteStore {
 	 */
 	updateTasks(input: {
 		items: Array<TaskUpdateItem>;
-	}): { ok: true; tasks: Task[] } | { ok: false; error: string } {
+	}): { ok: true; tasks: Task[]; deletedIds: string[] } | { ok: false; error: string } {
 		const items = input.items ?? [];
 		if (!items.length) {
-			return { ok: false, error: "items must be non-empty" };
+			return { ok: false, error: "tasks must be non-empty" };
 		}
 
 		const pre = validateUpdateBatch(items, this.state.tasks);
@@ -264,22 +267,17 @@ export class BteStore {
 		const working = this.state.tasks.map(cloneTask);
 		const byId = new Map(working.map((t) => [t.id, t]));
 		const touched: Task[] = [];
+		const deletedIds: string[] = [];
 
 		for (let i = 0; i < items.length; i++) {
 			const inputItem = items[i];
 			const taskId = inputItem.taskId.trim();
 			const task = byId.get(taskId);
-			if (!task) return { ok: false, error: `items[${i}]: task ${taskId} not found` };
+			if (!task) return { ok: false, error: `tasks[${i}]: task ${taskId} not found` };
 
 			if (inputItem.status === "deleted") {
 				deleteTaskFromWorking(working, byId, task);
-				touched.push(
-					cloneTask({
-						...task,
-						status: "cancelled",
-						updatedAt: Date.now(),
-					}),
-				);
+				deletedIds.push(taskId);
 				continue;
 			}
 
@@ -287,15 +285,15 @@ export class BteStore {
 				this.resolveAssociation(boardId),
 			);
 			if (!patched.ok) {
-				return { ok: false, error: `items[${i}]: ${patched.error}` };
+				return { ok: false, error: `tasks[${i}]: ${patched.error}` };
 			}
-			touched.push(cloneTask(task));
+			touched.push(task);
 		}
 
 		this.state.tasks = working;
 		this.touch();
 		this.persist();
-		return { ok: true, tasks: touched };
+		return { ok: true, tasks: touched.map(cloneTask), deletedIds };
 	}
 
 	getTask(taskId: string): Task | undefined {
@@ -305,6 +303,24 @@ export class BteStore {
 
 	listTasks(scope?: string | null | "*"): Task[] {
 		return tasksInScope(this.state, scope).map(cloneTask);
+	}
+
+	/** Resolve once, before reading or clearing; never treat a typo as an empty board. */
+	resolveScope(scope?: string, boardId?: string):
+		| { ok: true; scope: string | null; label: string }
+		| { ok: false; error: string } {
+		const kind = scope ?? (boardId === undefined ? "current" : "board");
+		if (kind === "board") {
+			if (!boardId) return { ok: false, error: 'scope "board" requires board_id' };
+			if (!getBoard(this.state, boardId)) return { ok: false, error: `board ${boardId} not found` };
+			return { ok: true, scope: boardId, label: boardId };
+		}
+		if (boardId !== undefined) return { ok: false, error: `board_id conflicts with scope "${kind}"` };
+		if (kind === "all") return { ok: true, scope: "*", label: "all scopes" };
+		if (kind === "standalone") return { ok: true, scope: null, label: "standalone" };
+		if (kind !== "current") return { ok: false, error: `Unknown scope: ${kind}` };
+		const active = this.state.activeBoardId;
+		return { ok: true, scope: active ?? null, label: active ?? "standalone" };
 	}
 
 	clearTasks(options?: {
@@ -368,6 +384,8 @@ export class BteStore {
 			nextBoardSeq: s.nextBoardSeq,
 			doc: active?.doc,
 			changedIds: partial?.changedIds,
+			deletedIds: partial?.deletedIds,
+			explanation: partial?.explanation,
 			error: partial?.error,
 		};
 	}
@@ -419,7 +437,7 @@ export class BteStore {
 			const lower = id.toLowerCase();
 			if (id === "*" || lower === "all") {
 				return {
-					error: 'boardId "*" / "all" is only valid for task list/clear',
+					error: 'Use scope "all" only for list/clear, not board_id',
 				};
 			}
 			if (!getBoard(this.state, id)) {
@@ -473,26 +491,5 @@ export class BteStore {
 		}
 		this.state.nextBoardSeq += 1;
 		return id;
-	}
-
-	private allocTaskId(): string {
-		this.state.nextTaskSeq = normalizeSequence(this.state.nextTaskSeq, this.state.tasks);
-		let id = `t${this.state.nextTaskSeq}`;
-		const existing = new Set(this.state.tasks.map((t) => t.id));
-		while (existing.has(id)) {
-			this.state.nextTaskSeq += 1;
-			id = `t${this.state.nextTaskSeq}`;
-		}
-		this.state.nextTaskSeq += 1;
-		return id;
-	}
-
-	private bumpTaskSeq(tasks: Task[]): void {
-		let max = normalizeSequence(this.state.nextTaskSeq, this.state.tasks) - 1;
-		for (const t of tasks) {
-			const m = /^t(\d+)$/.exec(t.id);
-			if (m) max = Math.max(max, Number(m[1]));
-		}
-		this.state.nextTaskSeq = Math.max(this.state.nextTaskSeq, max + 1);
 	}
 }

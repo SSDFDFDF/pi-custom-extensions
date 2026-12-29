@@ -323,11 +323,12 @@ describe("BteStore", () => {
 });
 
 describe("renderAgentContext", () => {
-	it("task-first copy in agent context", () => {
+	it("injects live state without duplicating the tool protocol", () => {
 		const store = new BteStore();
+		assert.equal(renderAgentContext(store.getState()), "");
 		store.createTasks({ items: [{ subject: "Only", status: "pending" }] });
 		const ctx = renderAgentContext(store.getState());
-		assert.match(ctx, /items\[\]/i);
+		assert.equal(ctx, "[ ] t1: Only");
 	});
 
 	it("flags in_progress outside active board", () => {

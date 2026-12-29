@@ -3,12 +3,14 @@ import { describe, it } from "node:test";
 import {
 	PI_MAX_WIDGET_LINES,
 	formatBoardHeaderPlain,
+	formatStatusText,
 	formatWidgetMoreLine,
 	planWidgetLayout,
+	refreshUi,
 	selectWidgetTasks,
 	widgetTaskCapacity,
 } from "../ui.ts";
-import { emptyState } from "../types.ts";
+import { DEFAULT_CONFIG, emptyState } from "../types.ts";
 
 function task(id, status, boardId) {
 	return {
@@ -36,6 +38,93 @@ function stateWith(boards, tasks, activeBoardId) {
 	return s;
 }
 
+function render(state, showWidget = true, theme = { fg: (color, text) => color + ":" + text, strikethrough: (text) => `~${text}~` }) {
+	const display = {};
+	const ui = {
+		theme,
+		setStatus: (_, text) => { display.status = text; },
+		setWidget: (_, lines) => { display.lines = lines; },
+	};
+	refreshUi({ hasUI: true, ui }, state, { ...DEFAULT_CONFIG, showWidget });
+	return display;
+}
+
+describe("task status", () => {
+	it("keeps empty scopes to a dim status and distinguishes work elsewhere", () => {
+		assert.deepEqual(render(emptyState()), { status: "dim:无任务", lines: undefined });
+		assert.equal(formatStatusText(emptyState()), "无任务");
+		const state = stateWith([{ id: "b1", title: "Work" }], [], "b1");
+		assert.deepEqual(render(state), { status: "dim:b1 空", lines: undefined });
+		state.tasks.push(task("t1", "pending"), task("t2", "completed"), task("t3", "in_progress"));
+		assert.deepEqual(render(state), { status: "dim:b1 空 +3", lines: undefined });
+		assert.match(formatStatusText(state), /\* b1: Work  空/);
+		assert.deepEqual(render(state, false), { status: undefined, lines: undefined });
+	});
+
+	it("keeps pending implicit and separates active, completed and cancelled counts", () => {
+		const state = stateWith([], [task("t1", "completed"), task("t2", "in_progress"), task("t3", "pending")]);
+		assert.equal(render(state).status, "accent:1/3 ●1");
+		state.tasks[2].status = "in_progress";
+		assert.equal(render(state).status, "accent:1/3 ●2");
+		state.tasks[2].status = "cancelled";
+		assert.equal(render(state).status, "accent:1/3 ●1 取消1");
+		state.tasks[1].status = "completed";
+		assert.deepEqual(render(state), { status: "dim:2/3 取消1", lines: undefined });
+	});
+
+	it("uses two marks and strikes only completed and cancelled titles", () => {
+		const tasks = ["completed", "in_progress", "pending", "cancelled"].map((s, i) => task(`t${i + 1}`, s, "b1"));
+		const state = stateWith([{ id: "b1", title: "Work" }], tasks, "b1");
+		const { status, lines } = render(state);
+		assert.equal(status, "accent:b1 1/4 ●1 取消1");
+		assert.deepEqual(lines, [
+			"muted:b1 Work", "success:● dim:t1 success:~t1~", "accent:● dim:t2 accent:t2",
+			"muted:○ dim:t3 muted:t3", "dim:○ dim:t4 dim:~t4~",
+		]);
+		assert.match(formatStatusText(state), /● t1: t1 \(完成\)\n● t2: t2\n○ t3: t3\n○ t4: t4 \(取消\)/);
+		state.activeBoardId = undefined;
+		assert.deepEqual(render(state), { status: "dim:独立 空 +4", lines: undefined });
+	});
+
+	it("labels closed rows when Pi Web drops the strike or a theme has no styling", (t) => {
+		const state = stateWith([], [task("t1", "completed"), task("t2", "in_progress"),
+			task("t3", "pending"), task("t4", "cancelled")]);
+		const plain = { fg: (_, text) => text, strikethrough: (text) => text };
+		assert.deepEqual(render(state, true, plain).lines, ["● t1 t1 (完成)", "● t2 t2", "○ t3 t3", "○ t4 t4 (取消)"]);
+		const key = Symbol.for("@agegr/pi-web/session-liveness/v1");
+		const previous = Object.getOwnPropertyDescriptor(globalThis, key);
+		t.after(() => {
+			if (previous) Object.defineProperty(globalThis, key, previous);
+			else delete globalThis[key];
+		});
+		globalThis[key] = { version: 1 };
+		const { lines } = render(state);
+		assert.deepEqual(lines, [
+			"success:● dim:t1 success:t1 (完成)", "accent:● dim:t2 accent:t2",
+			"muted:○ dim:t3 muted:t3", "dim:○ dim:t4 dim:t4 (取消)",
+		]);
+	});
+
+	it("collapses finished tasks, preserves details and reopens when work resumes", () => {
+		const state = stateWith([], [task("t1", "completed"), task("t2", "pending")]);
+		const current = state.tasks[1];
+		assert.equal(render(state).status, "muted:1/2");
+		current.status = "in_progress";
+		current.activeForm = "Running\ntests";
+		assert.equal(render(state).status, "accent:1/2 ●1");
+		assert.match(render(state).lines[1], /accent:Running tests/);
+		current.status = "completed";
+		assert.deepEqual(render(state), { status: "success:2/2", lines: undefined });
+		assert.match(formatStatusText(state), /● t2:/);
+		current.status = "cancelled";
+		assert.deepEqual(render(state), { status: "dim:1/2 取消1", lines: undefined });
+		state.tasks[0].status = "cancelled";
+		assert.equal(render(state).status, "dim:0/2 取消2");
+		current.status = "pending";
+		assert.equal(render(state).lines.length, 2);
+	});
+});
+
 describe("widget layout", () => {
 	it("capacity is 10 minus header", () => {
 		assert.equal(widgetTaskCapacity(false), 10);
@@ -54,7 +143,7 @@ describe("widget layout", () => {
 			[task("t1", "pending", "b1")],
 			"b1",
 		);
-		assert.equal(formatBoardHeaderPlain(one), "board: b1 Auth");
+		assert.equal(formatBoardHeaderPlain(one), "b1 Auth");
 
 		const multi = stateWith(
 			[
@@ -64,9 +153,7 @@ describe("widget layout", () => {
 			[task("t1", "pending", "b1")],
 			"b1",
 		);
-		const h = formatBoardHeaderPlain(multi);
-		assert.match(h, /board: b1 Auth/);
-		assert.match(h, /\+1 board/);
+		assert.equal(formatBoardHeaderPlain(multi), "b1 Auth (+1)");
 	});
 
 	it("fits → all tasks, normal order, no footer", () => {
@@ -133,7 +220,29 @@ describe("widget layout", () => {
 		);
 	});
 
-	it("footer says not shown, not more", () => {
+	it("keeps active tasks near the tail visible without reordering the list", () => {
+		const tasks = Array.from({ length: 12 }, (_, i) => task("t" + (i + 1), "pending", "b1"));
+		tasks[9].status = tasks[11].status = "in_progress";
+		const state = stateWith([{ id: "b1", title: "Build\nwork" }], tasks, "b1");
+		const { lines } = render(state);
+		assert.equal(lines.length, PI_MAX_WIDGET_LINES);
+		assert.match(lines[0], /Build work/);
+		assert.match(lines[1], /t1 /);
+		assert.match(lines[7], /t10 /);
+		assert.match(lines[8], /t12 /);
+		assert.equal(lines[9], "dim:… 待办4");
+	});
+
+	it("aligns titles for different ID lengths and counts each omitted state", () => {
+		const tasks = [task("t9", "pending"), task("t10", "in_progress")];
+		const { lines } = render(stateWith([], tasks));
+		assert.match(lines[0], /dim:t9  muted:t9$/);
+		assert.match(lines[1], /dim:t10 accent:t10$/);
+		tasks.push(task("t11", "completed"), task("t12", "cancelled"));
+		assert.equal(formatWidgetMoreLine(selectWidgetTasks(tasks, 1)), "… 待办1 进行1 完成1 取消1");
+	});
+
+	it("marks omitted rows separately from available work", () => {
 		const sel = selectWidgetTasks(
 			[
 				task("t1", "pending"),
@@ -142,9 +251,8 @@ describe("widget layout", () => {
 			],
 			2,
 		);
-		const line = formatWidgetMoreLine(sel);
-		assert.match(line, /not shown/i);
-		assert.doesNotMatch(line, /\bmore\b/i);
+		assert.equal(formatWidgetMoreLine(sel), "… 完成2");
+		assert.equal(formatWidgetMoreLine(selectWidgetTasks([], 10)), "");
 	});
 
 	it("plan with board + many tasks stays within Pi budget", () => {

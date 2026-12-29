@@ -2,133 +2,126 @@
 
 Structured task/board tools for Pi agents. **No plan mode, no tool locks, no goal binding.**
 
-## Default path
+## Quick start
 
-```text
-task create / update / list   ← primary (writes use items[])
-```
-
-## Advanced: multi-board
-
-```text
-board create | switch | list    ← optional named boards
-task.boardId
-board_doc                       ← optional design notes on a board
-```
-
-## Model
-
-```text
-tasks[]           flat task items (work alone)
-boards[]          optional containers (id b1, b2, …)
-activeBoardId?    default scope when set
-task.boardId?     optional link to a board
-```
-
-Rules:
-
-- Multiple `in_progress` tasks are allowed in a scope.
-- Action fields: `create` uses `items[{subject,…}]` plus optional top-level `boardId`; `update` uses `items[{taskId,…}]` (item `boardId` moves the task); `get` uses `taskIds`; `list` / `clear` use optional top-level `boardId`. Do not pass fields for another action.
-- **All write shapes use `items[]` only** (length 1 = single item). No parallel single-field create/update.
-- `create` = **append** (never deletes).
-- `update` = **patch by taskId** (omitted tasks kept; `status:"deleted"` removes a task).
-- `clear` = **wipe a scope** (the only bulk delete).
-- No hybrid-goal coupling.
-
-## Tools
-
-| Tool | Role |
-|------|------|
-| **task** | Primary: create / update / get / list / clear |
-| **board** | Optional multi-board CRUD |
-| **board_doc** | Optional markdown on a board |
-
-### Scope (`boardId`)
-
-| Value | Meaning |
-|-------|---------|
-| omit | active board, or standalone if none |
-| `bN` | that board |
-| `""` / `none` / `standalone` | standalone tasks |
-| `*` / `all` | list/clear only: all tasks |
-
-### `task create` (append)
+No board is needed. Append steps with `create_tasks`:
 
 ```json
 {
-  "action": "create",
-  "items": [
-    { "subject": "Map auth", "status": "pending" },
-    { "subject": "Add tests", "status": "in_progress" }
+  "tasks": [
+    { "title": "Map auth", "status": "in_progress" },
+    { "title": "Add tests" }
   ]
 }
 ```
 
-### `task update` (patch)
+Use the returned IDs to patch only the changed tasks with `update_tasks`:
 
 ```json
 {
-  "action": "update",
-  "items": [
-    { "taskId": "t1", "status": "completed" },
-    { "taskId": "t2", "status": "in_progress" }
-  ]
+  "tasks": [
+    { "id": "t1", "status": "completed" },
+    { "id": "t2", "status": "in_progress", "depends_on": ["t1"] }
+  ],
+  "explanation": "Auth mapped; starting regression tests."
 }
 ```
 
-### `task update` (delete)
+Each write is a non-empty batch. A failed batch commits nothing. Multiple tasks may be
+`in_progress`. `explanation` describes a single update in the UI, not a task or board note.
 
-Removal is an explicit patch — set `status` to `deleted`:
+## Model tools
 
-```json
-{
-  "action": "update",
-  "items": [
-    { "taskId": "t3", "status": "deleted" }
-  ]
-}
-```
+Pi declares `create_tasks`, `update_tasks` and `list_tasks` directly. With `tool_search` or
+`codemode` active, the other four tools are discoverable under `bte` (e.g. search for `bte`).
+Without either, pi-bte makes those tools directly available at session start and on tree
+changes. It respects Pi's registry filters and never enables discovery tools itself.
 
-To wipe a whole scope, use `task clear` (optionally `boardId`).
+| Tool | Arguments and behavior |
+|------|------------------------|
+| `create_tasks` | `tasks: [{title, …}]`, optional `board_id`. Appends; returns IDs in input order. |
+| `update_tasks` | `tasks: [{id, …}]`, optional `explanation`. Omitted tasks and fields are kept. |
+| `list_tasks` | `{}` for current tasks, optional `status`, `board_id` or `scope`. Does not switch boards. |
+| `get_tasks` | `ids: ["t1", …]`. Returns a JSON array even for one ID. |
+| `clear_tasks` | Explicit `scope` required. Removes tasks only, never boards or documents. |
+| `board` | `action`: `create` (optional `title`, `activate`, default active), `list`, `switch` (`board_id` or `"standalone"`), `rename` (`board_id`, `title`), `delete` (`board_id`, optional `delete_tasks`, default detach). |
+| `board_doc` | `action`: `get`, `set` (`body` required, `title` optional), or `clear`. Optional `board_id`, otherwise the active board. |
 
-### Tool `details`
+Task fields: `title`, `description`, `active_form` (widget override), `status`
+(`pending` by default, `in_progress`, `completed`, `cancelled`), `depends_on` and `blocks`.
+The two dependency lists are independent. They reference existing tasks in the same scope,
+not new tasks in the same create batch. On update a supplied list replaces that list;
+`[]` clears it. Use `get_tasks` to read current links before editing them.
 
-| Field | Meaning |
-|-------|---------|
-| `tasks` | **Full** task list (all scopes) — required for session reconstruction |
-| `scopedTasks` | Active/default scope, **or** the scope of a `task list` call |
-| `focusTasks` / `focusBoardId` | Last write focus |
-| `boards` / `activeBoardId` / sequences / `doc` | Board metadata |
+- Move a task with `update_tasks` → `{"tasks":[{"id":"t2","board_id":"b1"}]}`.
+  Moving removes links to the old scope. Use `"standalone"` to detach.
+- Delete a task with `update_tasks` → `{"tasks":[{"id":"t2","status":"deleted"}]}`.
+  No other fields are allowed on this row. Unlike `cancelled`, deletion removes the task.
+- `scope` is `current` (active board or standalone), `standalone`, `board` (requires `board_id`),
+  or `all`. `list_tasks` also accepts `{"board_id":"b1"}` without `scope`.
+  To clear one board pass `{"scope":"board","board_id":"b1"}`. Other scopes reject `board_id`.
 
-## Command
+## User commands
 
 ```text
-/bte status|show
+/bte                         Current status (aliases: /bte status, /bte show)
+/bte list [--all | --board <id> | --standalone]
 /bte boards
-/bte clear [--all] [--doc]
+/bte new <title>             Create and activate a board
+/bte switch <id|standalone>
+/bte doc                     Read the active board document
+/bte clear [--all | --board <id> | --standalone] [--doc]
 /bte config [key=value]
+/bte help
 ```
+
+`/bte clear` defaults to the current scope. `--doc` additionally clears the selected
+board document(s); it cannot be used for standalone tasks. Unknown or conflicting flags
+are rejected before any write. `/bte clear --all` requires interactive confirmation and
+is cancelled if the state changes while the dialog is open. The model's `clear_tasks`
+uses explicit scope selection, not the slash-command dialog.
+
+## Upgrading from 0.2
+
+The `task` tool is no longer registered. Replace `action` with the corresponding tool
+name, `items` with `tasks`, `subject` with `title`, `taskId`/`taskIds` with `id`/`ids`,
+`boardId` with `board_id`, and `deleteTasks` with `delete_tasks`. Update any explicit tool
+allowlists as well. Existing sessions need no migration: reconstruction reads legacy `task`
+results and new results in branch order. Tool `details.tasks` always contains the full
+internal snapshot, even when `scopedTasks` contains a filtered list. `focusTasks` excludes
+deleted tasks; `deletedIds` records removals.
 
 ## UI
 
-- Footer: board id + `done/total`
-- Widget: `board: b1 Auth` + prioritized tasks (see below)
+- Task rows use `○` (muted pending) and `●` (highlighted active). Completed tasks
+  use `●` in the success color and cancelled ones a dim `○`, both struck through.
+  Pi Web and plain text use `(完成)` and `(取消)` instead of strikethrough.
+  Model-facing lists keep their text checkboxes.
+- The footer keeps completed/total in place: `无任务` → `0/3` → `1/3 ●1` → `3/3`.
+  `2/3 取消1` means two completed and one cancelled. Pending counts are implicit.
+- `b1 空 +3` means b1 is empty with three tasks elsewhere. `/bte boards` shows
+  titles and progress by scope (`*` current, `独立` standalone).
+- Empty and finished scopes use only the footer. The widget returns when a task opens.
+  `/bte` still shows all tasks in the current scope, including completed and cancelled ones.
+- Update results show up to three affected IDs using the same task styles.
+  Expand the result for the rest. Model receipts stay short.
 
 ### Widget layout (≤10 lines total)
 
 Pi hard-caps each extension widget at **10 lines**. bte uses that budget only (no extra soft cap):
 
 ```text
-[0–1] board: b1 Auth · +1 boards
+[0–1] b1 Auth (+1)
 [0–N] tasks (normal list order)
-[0–1] … 3 done not shown
+[0–1] … 待办1 完成3
 ```
 
-- Multi-board hint stays on the **same** header line (`· +N boards`).
-- Over budget: squeeze **finished** first (small ids first); open tasks keep order; then drop open **tail**.
-- Footer is **display hide** (`not shown`), not “more work”.
+- `(+N)` counts other boards on the **same** header line.
+- Over budget: keep **in progress** first, then pending, then finished (larger IDs first).
+  Selected tasks stay in their original order.
+- `…` counts hidden rows by status without relying on color.
 
-Full list: `/bte status` or `task list` (not limited to the widget).
+Hide both the footer and widget without changing model context:
 
 ```text
 /bte config showWidget=false
@@ -137,6 +130,8 @@ Full list: `/bte status` or `task list` (not limited to the widget).
 ## Persistence
 
 Session custom entry `bte-state` + tool-result `details`. Rebuilt from the active branch.
+When `injectContext` is on, Pi receives live state in a separate `task_board` prompt section
+(appended as text for a forced prompt). No tasks and no boards means no extra context.
 
 Config: `~/.pi/agent/pi-bte.config.json`
 

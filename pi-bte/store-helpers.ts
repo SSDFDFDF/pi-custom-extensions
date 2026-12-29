@@ -17,10 +17,8 @@ export type TaskUpdateItem = {
 	description?: string;
 	activeForm?: string;
 	boardId?: string | null;
-	addBlocks?: string[];
-	addBlockedBy?: string[];
-	removeBlocks?: string[];
-	removeBlockedBy?: string[];
+	blocks?: string[];
+	blockedBy?: string[];
 	metadata?: Record<string, unknown>;
 };
 
@@ -32,13 +30,13 @@ export function validateUpdateBatch(
 	const existingIds = new Set(existing.map((t) => t.id));
 	for (let i = 0; i < items.length; i++) {
 		const id = items[i].taskId?.trim();
-		if (!id) return { ok: false, error: `items[${i}]: taskId is required` };
+		if (!id) return { ok: false, error: `tasks[${i}]: id is required` };
 		if (seen.has(id)) {
-			return { ok: false, error: `items[${i}]: duplicate taskId ${id}` };
+			return { ok: false, error: `tasks[${i}]: duplicate id ${id}` };
 		}
 		seen.add(id);
 		if (!existingIds.has(id)) {
-			return { ok: false, error: `items[${i}]: task ${id} not found` };
+			return { ok: false, error: `tasks[${i}]: task ${id} not found` };
 		}
 	}
 	return { ok: true };
@@ -90,36 +88,21 @@ export function applyTaskPatch(
 
 	const nextSubject = inputItem.subject?.trim();
 	if (inputItem.subject !== undefined && !nextSubject) {
-		return { ok: false, error: "subject cannot be empty" };
+		return { ok: false, error: "title cannot be empty" };
 	}
 
-	const scopeTasks = working.filter((t) =>
-		nextBoardId ? t.boardId === nextBoardId : !t.boardId,
-	);
-	const dependencyError = validateDependencyIds(
-		[...(inputItem.addBlocks ?? []), ...(inputItem.addBlockedBy ?? [])],
-		new Set(scopeTasks.map((t) => t.id)),
-		task.id,
-	);
-	if (dependencyError) return { ok: false, error: dependencyError };
-
-	if (inputItem.boardId !== undefined && nextBoardId !== task.boardId) {
-		const destIds = new Set(scopeTasks.map((t) => t.id));
-		task.blocks = pruneIds(task.blocks, destIds, task.id);
-		task.blockedBy = pruneIds(task.blockedBy, destIds, task.id);
-		// Unlink from old-scope peers only.
-		for (const t of working) {
-			const same = task.boardId ? t.boardId === task.boardId : !t.boardId;
-			if (!same || t.id === task.id) continue;
-			if (t.blocks) {
-				const next = t.blocks.filter((id) => id !== task.id);
-				t.blocks = next.length ? next : undefined;
-			}
-			if (t.blockedBy) {
-				const next = t.blockedBy.filter((id) => id !== task.id);
-				t.blockedBy = next.length ? next : undefined;
-			}
-		}
+	if (inputItem.blocks?.length || inputItem.blockedBy?.length) {
+		const ids = new Set(working.filter((t) => t.boardId === nextBoardId).map((t) => t.id));
+		const error = validateDependencyIds(
+			[...(inputItem.blocks ?? []), ...(inputItem.blockedBy ?? [])], ids, task.id,
+		);
+		if (error) return { ok: false, error };
+	}
+	if (nextBoardId !== task.boardId) {
+		// Edges are local to a scope. Never carry them across a move.
+		stripIdFromDeps(working, task.id);
+		task.blocks = undefined;
+		task.blockedBy = undefined;
 	}
 
 	if (nextSubject !== undefined) task.subject = nextSubject;
@@ -131,33 +114,13 @@ export function applyTaskPatch(
 	}
 	if (inputItem.status !== undefined) task.status = inputItem.status;
 	if (inputItem.boardId !== undefined) task.boardId = nextBoardId;
-	if (inputItem.addBlocks?.length) {
-		task.blocks = mergeIds(task.blocks, inputItem.addBlocks);
-	}
-	if (inputItem.addBlockedBy?.length) {
-		task.blockedBy = mergeIds(task.blockedBy, inputItem.addBlockedBy);
-	}
-	if (inputItem.removeBlocks?.length) {
-		task.blocks = removeIds(task.blocks, inputItem.removeBlocks);
-	}
-	if (inputItem.removeBlockedBy?.length) {
-		task.blockedBy = removeIds(task.blockedBy, inputItem.removeBlockedBy);
-	}
+	if (inputItem.blocks !== undefined) task.blocks = normalizeIdList(inputItem.blocks);
+	if (inputItem.blockedBy !== undefined) task.blockedBy = normalizeIdList(inputItem.blockedBy);
 	if (inputItem.metadata !== undefined) {
 		task.metadata = { ...(task.metadata ?? {}), ...inputItem.metadata };
 	}
 	task.updatedAt = Date.now();
 	return { ok: true };
-}
-
-// Removed: Multiple in_progress tasks are now allowed per scope
-
-export function repairInProgressForScope(
-	allTasks: Task[],
-	scopeBoardId: string | undefined,
-): void {
-	// Removed: Multiple in_progress tasks are now allowed per scope
-	// This function is kept for compatibility but does nothing
 }
 
 export function normalizeIdList(ids?: string[]): string[] | undefined {
@@ -173,22 +136,6 @@ export function pruneIds(
 ): string[] | undefined {
 	const pruned = ids?.filter((id) => id !== selfId && retained.has(id));
 	return pruned?.length ? [...new Set(pruned)] : undefined;
-}
-
-export function mergeIds(existing: string[] | undefined, add: string[]): string[] {
-	return [
-		...new Set([...(existing ?? []), ...add.map((s) => s.trim()).filter(Boolean)]),
-	];
-}
-
-export function removeIds(
-	existing: string[] | undefined,
-	remove: string[],
-): string[] | undefined {
-	if (!existing?.length) return undefined;
-	const drop = new Set(remove.map((s) => s.trim()).filter(Boolean));
-	const next = existing.filter((id) => !drop.has(id));
-	return next.length ? next : undefined;
 }
 
 export function validateDependencyIds(
