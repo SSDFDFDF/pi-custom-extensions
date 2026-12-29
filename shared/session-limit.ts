@@ -32,8 +32,8 @@ export interface SessionLimitToggle {
 
 const INVALID_REQUEST = "invalid_request_error";
 
-/** Recognized session-limit classes, plus gateway credential blocks. */
-export type SessionLimitKind = "call-limit" | "context-limit" | "round-limit" | "manual-limit" | "credential-block";
+/** Recognized session-limit classes, plus gateway credential blocks and session stops. */
+export type SessionLimitKind = "call-limit" | "context-limit" | "round-limit" | "manual-limit" | "credential-block" | "session-stopped";
 
 // Match the whole limit clause and the instruction, not numbers in arbitrary provider text.
 const TRAILING_NOTE = /[。.!！]?(?:（[^（）]*）|\([^()]*\))[。.!！]?$/u;
@@ -60,16 +60,21 @@ const CALL_LIMIT = "本会话累计调用已达 100 次上限，请新开会话�
 const CONTEXT_LIMIT = "当前会话上下文已接近 250K 上限，请直接新开一个会话继续（此前已完成的轮次会自动保留计入通过率）";
 const EN_CALL_LIMIT_MESSAGE = "This session has reached its limit of 100 API calls. Start a new session to continue. Previously approved records are unaffected.";
 
+// Any non-retry reassurance tail is allowed after "Start a new session to continue",
+// because gateways vary this sentence ("Completed turns are unaffected.", "Your
+// account is unaffected.", "Completed turns will still count..."). Tails offering a
+// retry branch (retry / try again / 稍后重试) are still rejected.
+const EN_TAIL_FORBIDDEN = /\bretry\b|\btry\s+again\b|\bwait\b|稍后|重试/iu;
+
 function matchEnglishLimit(text: string): SessionLimitKind | undefined {
 	const raw = text.trim().replace(/\s+/gu, " ");
-	// Drop an optional trailing reassurance note (parenthetical or sentence).
-	const note = new RegExp(String.raw`(?:\s*\(\s*|\s+)${EN_REASSURANCE}\s*\)?\.?$`, "iu").exec(raw);
-	const trimmed = note ? raw.slice(0, note.index).replace(/[.;\s]+$/u, "") : raw.replace(TRAILING_NOTE, "").trim();
-	const full = new RegExp(String.raw`^(.+?)[.,;:!]?\s+(${EN_NEW_SESSION})\.?$`, "iu").exec(trimmed);
-	if (!full) return;
-	const reason = full[1];
+	const instruction = new RegExp(String.raw`^(.+?)[.,;:!]?\s+(${EN_NEW_SESSION})(?=$|[\s.,;:!])\s*[.,;:!]?\s*(.*)$`, "iu").exec(raw);
+	if (!instruction) return;
+	const reason = instruction[1];
+	const tail = (instruction[3] ?? "").trim().replace(/[。！!]+$/u, "");
+	if (tail.length > 240 || EN_TAIL_FORBIDDEN.test(tail)) return;
 	if (EN_ROUND_LIMIT.test(reason)) return "round-limit";
-	if (EN_CALL_PATTERN.test(reason)) return raw === EN_CALL_LIMIT_MESSAGE ? "call-limit" : "manual-limit";
+	if (EN_CALL_PATTERN.test(reason)) return text.trim() === EN_CALL_LIMIT_MESSAGE ? "call-limit" : "manual-limit";
 	if (EN_CONTEXT_PATTERN.test(reason)) return "context-limit";
 }
 
@@ -284,6 +289,17 @@ function isCredentialBlock(text: string): boolean {
  * ignored, and a body-less message never matches: the markers plus the exact
  * limit clause are what keep an arbitrary error from rotating an identity.
  */
+// Gateway session-level shutdown: stronger than a single-request credential
+// block, instructs starting a new session (the remote session id itself is stopped).
+function isSessionStopped(text: string): boolean {
+	const s = text.trim().replace(/\s+/gu, " ");
+	const re = new RegExp(
+		String.raw`^${EN_SUBJECT}\s+was\s+(?:stopped|terminated|closed|halted)\s+because\s+(?:it\s+)?may\s+contain\s+(?:a\s+)?(?:key|token|api[\s-]+key|credential|sign-in\s+credential)[^.]{0,60}\.\s*(?:please\s+)?(?:remove|redact)\b[^.]{0,60}\bstart\s+(?:a\s+)?new\s+session\.?(?:\s+your\s+account\s+is\s+unaffected\.)?$`,
+		"iu",
+	);
+	return re.test(s);
+}
+
 export function matchSessionLimit(message: {
 	role?: unknown;
 	stopReason?: unknown;
@@ -296,6 +312,7 @@ export function matchSessionLimit(message: {
 	if (body === undefined) return;
 	const text = readInvalidRequestMessage(body);
 	if (text === undefined) return;
+	if (isSessionStopped(text)) return "session-stopped";
 	if (isCredentialBlock(text)) return "credential-block";
 	const main = text.trim().replace(TRAILING_NOTE, "");
 	if (/\d\s+\d/u.test(main)) return; // Never turn "1 00" into "100".

@@ -31,7 +31,10 @@
 当前会话上下文已接近 250K 上限，请直接新开一个会话继续（此前已完成的轮次会自动保留计入通过率）
 This session has reached its limit of 100 API calls. Start a new session to continue. Previously approved records are unaffected.
 This session is approaching the context limit of 250K. Start a new session to continue. Completed turns will still count toward your pass rate.
+This session has reached its limit of 100 turns. Start a new session to continue. Completed turns are unaffected.
 ```
+
+英文句子的尾注说明（例如「已完成轮次不受影响」「通过率仍会保留」等）允许变化，只要不含 `retry` / `try again` / `wait` / `稍后重试` 这类稍后重试分支，长度不超过 240 字符。
 
 标准英文调用上限提示（仅空白差异）与中文标准调用上限提示一样按 `call-limit` 处理：达到本地 `callLimit` 或 `compactAtTokens` 时先压缩再接续，未达到时轮换标识后交给 Pi 原生重试一次。其他英文措辞变体与中文变体一样归为 `manual-limit`，轮换后直接压缩接续。
 
@@ -63,6 +66,16 @@ This request was blocked before forwarding because it may contain a real API key
 4. **只修改发送给模型的出站副本**，磁盘 JSONL 原始记录、UI 展示和内存会话原记录均保持不变，工具调用与返回配对不受影响。
 5. 交回 Pi 原生重试（需要 `retry.enabled` 且 `maxRetries >= 1`）。同一次用户请求内最多接续 `maxContinuations` 次；达到上限或原生重试不可用时停止，不把错误交回 `kun-retry` 无限重试。
 6. 用户发送新的消息时自动关闭本轮脱敏开关并重置接续预算。模型收到脱敏上下文后应清理源文件/测试中的类密钥字面量（例如改成短占位符），避免下一轮真实工具输出再次带密钥。
+
+### 远端会话被封停（session-stopped）
+
+网关在对同一会话连续多次拦截后，可能直接停止该远端会话并要求新开：
+
+```
+This session was stopped because it may contain a key, token or sign-in credential. Remove that material and start a new session. Your account is unaffected.
+```
+
+归为 `session-stopped`（`kun-retry` 同样不再追加 `nl` 提示或切模型）。处理方式是**只轮换远端会话标识、开启出站上下文脱敏，然后请求一次 Pi 原生重试**（不压缩上下文，避免丢失细节；受 `maxContinuations` 与原生重试开关约束）。如果本机上下文里仍残留未脱敏的密钥字面量，需要先用 `context_edit` 清理后再恢复。
 
 ## 匹配后的处理
 

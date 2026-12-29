@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { beforeEach, test } from "node:test";
 import { createJiti } from "jiti";
-import { CALL, CONTEXT, CREDENTIAL, CREDENTIAL_MESSAGE, CREDENTIAL_ZH, EN_CALL, EN_CALL_MESSAGE, EN_CONTEXT, EN_CONTEXT_MESSAGE, PROVIDER, ROUND } from "./_errors.mjs";
+import { CALL, CONTEXT, CREDENTIAL, CREDENTIAL_MESSAGE, CREDENTIAL_ZH, EN_CALL, EN_CALL_MESSAGE, EN_CONTEXT, EN_CONTEXT_MESSAGE, EN_ROUND_TURNS, EN_ROUND_TURNS_MESSAGE, PROVIDER, ROUND, SESSION_STOPPED } from "./_errors.mjs";
 
 const registry = Symbol.for("pi.client-mimic.rewrite-service-registry");
 let configPath;
@@ -196,6 +196,50 @@ test("reject English non-session quotas, wrong numbers, missing instructions and
 		"This session has reached its limit of 250M context. Start a new session to continue.",
 		"Example: This session has reached its limit of 100 API calls. Start a new session to continue.",
 	]) assert.equal(shared.matchSessionLimit(gatewayError(message)), undefined, message);
+});
+
+test("recognize 100 turns with Completed turns tail and session-stopped envelopes", () => {
+	assert.equal(shared.matchSessionLimit(failure(EN_ROUND_TURNS)), "round-limit");
+	assert.equal(shared.matchSessionLimit(failure(`${EN_ROUND_TURNS} [kun-retry-nl] provider returned error`)), "round-limit");
+	assert.equal(shared.matchSessionLimit(gatewayError(`${EN_ROUND_TURNS_MESSAGE}\n`)), "round-limit");
+	// Arbitrary non-retry reassurance sentences after "Start a new session to continue" are allowed.
+	for (const tail of ["", "Completed turns are unaffected.", "Your progress is saved.", "Completed turns remain available and your pass rate is preserved."]) {
+		assert.equal(shared.matchSessionLimit(gatewayError(`This session has reached its limit of 100 turns. Start a new session to continue. ${tail}`.trim())), "round-limit", tail);
+	}
+	// Still reject if the tail offers a retry-later or retry-now branch, or wrong counts.
+	for (const bad of [
+		"This session has reached its limit of 100 turns. Start a new session to continue, or retry after a few minutes.",
+		"This session has reached its limit of 100 turns. Start a new session to continue or try again now.",
+		"This session has reached its limit of 100 turns. Start a new session to continue. You can retry later.",
+		"This session has reached its limit of 101 turns. Start a new session to continue. Completed turns are unaffected.",
+	]) assert.equal(shared.matchSessionLimit(gatewayError(bad)), undefined, bad);
+
+	assert.equal(shared.matchSessionLimit(failure(SESSION_STOPPED)), "session-stopped");
+	assert.equal(shared.matchSessionLimit(failure(`${SESSION_STOPPED} [kun-retry-nl] provider returned error`)), "session-stopped");
+	// Not confused with ordinary transient errors.
+	assert.equal(shared.matchSessionLimit(gatewayError("Session service temporarily stopped responding. Try again later.")), undefined);
+});
+
+test("session-stopped rotates identity, enables redaction and requests one native retry without compacting", async () => {
+	let rotations = 0;
+	let compactions = 0;
+	const h = harness({ rotate: { rotated: true } });
+	globalThis[registry].get("pi-session").rotateSessionIdentity = () => { rotations++; return { rotated: true }; };
+	const origCompact = h.ctx.compact;
+	h.ctx.compact = (...a) => { compactions++; return origCompact?.(...a); };
+	h.hooks.get("session_start")({}, h.ctx);
+	await h.command("on");
+	const result = h.end(failure(SESSION_STOPPED));
+	assert.ok(result?.message, "returns replacement for native retry");
+	assert.equal(rotations, 1, "rotated remote identity");
+	assert.equal(compactions, 0, "did not compact");
+	assert.equal(h.aborted.length, 0, "not aborted");
+	assert.equal(h.sent.length, 0, "no continuation follow-up");
+	assert.ok(result.message.errorMessage.includes("[session-rollover]"));
+	// Outbound context redaction is enabled so a lingering credential literal cannot re-trigger on the fresh session.
+	const key = "sk-" + "Q1w2E3r4T5y6U7i8O9p0A1s2";
+	const out = await h.hooks.get("context")({ type: "context", messages: [{ role: "toolResult", toolCallId: "t1", content: [{ type: "text", text: `token ${key}` }] }] }, h.ctx);
+	assert.ok(out?.messages && !JSON.stringify(out.messages).includes(key), "outbound redaction active on fresh identity");
 });
 
 test("a trailing retry hint still leaves the first complete body readable", () => {

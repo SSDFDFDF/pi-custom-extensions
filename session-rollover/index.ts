@@ -19,7 +19,7 @@ import { rotateRemoteIdentity } from "./service.ts";
 const COMMAND = "rollover";
 // Pi refuses to summarize when no older history is left. That is not a failure to recover from.
 const NOTHING_TO_COMPACT = /^(?:Nothing to compact|Already compacted)/;
-const LIMIT_LABEL: Record<Exclude<SessionLimitKind, "credential-block">, string> = {
+const LIMIT_LABEL: Record<Exclude<SessionLimitKind, "credential-block" | "session-stopped">, string> = {
 	"call-limit": "100 次调用上限",
 	"context-limit": "250K 上下文上限",
 	"round-limit": "100 轮上限",
@@ -252,6 +252,25 @@ export default function sessionRollover(pi: ExtensionAPI): void {
 		}
 
 		if (limit === "credential-block") return handleCredentialBlock(ctx, state, message);
+
+		if (limit === "session-stopped") {
+			// The remote session id itself was stopped by the gateway (often after
+			// repeated credential blocks). Rotating the remote identity gives it a
+			// fresh session; redacting outbound context prevents a lingering literal
+			// from immediately re-triggering. No compaction: keep context intact.
+			const retry = nativeRetryStatus(pi);
+			state.redactContext = true;
+			if (retry !== "enabled") {
+				return stop(ctx, retry === "unreadable" ? "无法读取 Pi 原生重试设置" : "会话被网关停止，且 Pi 原生重试已关闭或次数为零（已开启出站脱敏）", "error");
+			}
+			const rotation = rotateRemoteIdentity(manager);
+			if (!rotation.rotated) return stop(ctx, `会话被网关停止且无法更换远端会话标识：${rotation.reason}`, "error");
+			state.continuations += 1;
+			state.calls = 0;
+			updateFooter(ctx, state);
+			notify(ctx, `远端会话已被网关停止，已更换新的远端会话标识并开启出站上下文脱敏，请求 Pi 原生重试（第 ${state.continuations}/${config.maxContinuations} 次）。`);
+			return retryResult(message);
+		}
 
 		const callsBeforeRotation = state.calls;
 		const tokens = contextTokens(ctx);
