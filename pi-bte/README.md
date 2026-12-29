@@ -96,7 +96,7 @@ deleted tasks; `deletedIds` records removals.
 - Task rows use `○` (muted pending) and `●` (highlighted active). Completed tasks
   use `●` in the success color and cancelled ones a dim `○`, both struck through.
   Pi Web and plain text put the status between the ID and title, e.g.
-  `● t1 (完成) 分析源码` or `○ t2 (取消) 发布`, so it survives title truncation.
+  `● t1 (完成)分析源码` or `○ t2 (取消)发布`, so it survives title truncation.
   Model-facing lists keep their text checkboxes.
 - The footer keeps completed/total in place: `无任务` → `0/3` → `1/3 ●1` → `3/3`.
   `2/3 取消1` means two completed and one cancelled. Pending counts are implicit.

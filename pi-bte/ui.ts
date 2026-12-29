@@ -38,7 +38,7 @@ function paintTask(status: TaskStatus, id: string, theme?: Theme, title?: string
 	if (status === "completed" || status === "cancelled") {
 		const struck = piWeb in globalThis ? text : theme?.strikethrough?.(text) ?? text;
 		if (struck !== text) text = struck;
-		else text = title === undefined ? `${id} (${label})` : `(${label}) ${title}`;
+		else text = title === undefined ? `${id} (${label})` : `(${label})${title}`;
 	}
 	const idBit = title === undefined ? "" : `${theme ? theme.fg("dim", id) : id} `;
 	if (!theme) return `${mark} ${idBit}${text}`;
