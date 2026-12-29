@@ -48,9 +48,21 @@ const LIMIT_LABEL: Record<SessionLimit, string> = {
 	"round-limit": "100 轮上限",
 	"manual-limit": "会话上限",
 };
-const USAGE = "/rollover on | off | status | global on | global off | global status";
+const COMPLETIONS = [
+	["on", "本次开启"],
+	["off", "本次关闭"],
+	["status", "查看状态"],
+	["global on", "全局开启"],
+	["global off", "全局关闭"],
+	["global status", "全局状态"],
+].map(([value, description]) => ({ value, label: value, description }));
+const USAGE = `/${COMMAND} [global] on|off|status`;
 const REGISTRY_KEY = Symbol.for("pi.client-mimic.rewrite-service-registry");
 const SERVICE_VERSION = 1;
+
+function normalizeArgs(args: string): string {
+	return args.trimStart().toLowerCase().replace(/\s+/g, " ");
+}
 
 interface RolloverConfig {
 	globalEnabled: boolean;
@@ -170,6 +182,8 @@ interface SessionState {
 	continuations: number;
 	/** 压缩进行中；期间不再响应新的上限错误。 */
 	compacting: boolean;
+	/** 上次成功显示的页脚，避免每轮重复刷新。 */
+	footer?: string;
 }
 
 export default function sessionRollover(pi: ExtensionAPI): void {
@@ -178,13 +192,27 @@ export default function sessionRollover(pi: ExtensionAPI): void {
 	let cfg = DEFAULT_CONFIG;
 	const states = new WeakMap<object, SessionState>();
 
+	function updateFooter(ctx: ExtensionContext, state: SessionState): void {
+		if (!ctx.hasUI) return;
+		const scope = state.mode === "global" ? "G" : "S";
+		const text = state.mode === "off" ? undefined
+			: `↻${scope} ${state.continuations}/${cfg.maxContinuations} ${state.calls}/${cfg.callLimit}${state.compacting ? " 压缩中" : ""}`;
+		if (text === state.footer) return;
+		try {
+			ctx.ui.setStatus(COMMAND, text);
+			state.footer = text;
+		} catch {
+			/* A stale UI must never interrupt recovery. */
+		}
+	}
+
 	function setMode(manager: object, mode: SessionState["mode"]): SessionState {
 		const previous = states.get(manager);
 		const enabled = mode !== "off";
 		if (previous?.mode === mode) return previous;
 		// A scope change must reach subscribers without resetting an active budget.
 		const state = previous && enabled && previous.mode !== "off"
-			? previous : { mode, calls: 0, continuations: 0, compacting: false };
+			? previous : { mode, calls: 0, continuations: 0, compacting: false, footer: previous?.footer };
 		state.mode = mode;
 		states.set(manager, state);
 		if (previous || enabled) {
@@ -193,10 +221,12 @@ export default function sessionRollover(pi: ExtensionAPI): void {
 		return state;
 	}
 
-	function refresh(manager: object): SessionState {
+	function refresh(ctx: ExtensionContext): SessionState {
 		cfg = loadConfig(path);
-		const local = states.get(manager)?.mode === "session";
-		return setMode(manager, cfg.globalEnabled ? "global" : local ? "session" : "off");
+		const local = states.get(ctx.sessionManager)?.mode === "session";
+		const state = setMode(ctx.sessionManager, cfg.globalEnabled ? "global" : local ? "session" : "off");
+		updateFooter(ctx, state);
+		return state;
 	}
 
 	function notify(ctx: ExtensionContext, text: string, level: "info" | "warning" | "error" = "info"): void {
@@ -226,19 +256,19 @@ export default function sessionRollover(pi: ExtensionAPI): void {
 
 	pi.on("session_start", (_event, ctx) => {
 		setMode(ctx.sessionManager, "off");
-		refresh(ctx.sessionManager);
+		refresh(ctx);
 	});
 
 	// Also covers already open agents, including those in other processes or on another bus.
 	// Synchronize before message_end, since kun-retry may be the first handler there.
 	pi.on("turn_start", (_event, ctx) => {
-		refresh(ctx.sessionManager);
+		refresh(ctx);
 	});
 
 	pi.on("session_shutdown", (_event, ctx) => {
 		// Publish the off state first: a manager reused by a replacement session
 		// must not keep kun-retry's guard from the previous owner.
-		setMode(ctx.sessionManager, "off");
+		updateFooter(ctx, setMode(ctx.sessionManager, "off"));
 		states.delete(ctx.sessionManager);
 	});
 
@@ -246,7 +276,9 @@ export default function sessionRollover(pi: ExtensionAPI): void {
 	pi.on("input", (event, ctx) => {
 		if (event.source === "extension") return;
 		const state = states.get(ctx.sessionManager);
-		if (state) state.continuations = 0;
+		if (!state?.continuations) return;
+		state.continuations = 0;
+		updateFooter(ctx, state);
 	});
 
 	// Track the actual remote session accounting: only successful agent-loop
@@ -255,6 +287,7 @@ export default function sessionRollover(pi: ExtensionAPI): void {
 		const state = states.get(ctx.sessionManager);
 		if (!state || state.mode === "off" || event.status < 200 || event.status >= 300) return;
 		state.calls += 1;
+		updateFooter(ctx, state);
 	});
 
 	pi.on("message_end", (event, ctx) => {
@@ -290,6 +323,8 @@ export default function sessionRollover(pi: ExtensionAPI): void {
 		if (!rotation.rotated) return stop(ctx, `无法更换远端会话标识：${rotation.reason}`, "error");
 		state.continuations += 1;
 		state.calls = 0;
+		state.compacting = reached;
+		updateFooter(ctx, state);
 		const detail = `${LIMIT_LABEL[limit]}；第 ${state.continuations} 次；切换前成功调用 ${callsBeforeRotation} 次，上下文 ${tokens ?? "未知"} tokens`;
 
 		if (!reached) {
@@ -302,12 +337,11 @@ export default function sessionRollover(pi: ExtensionAPI): void {
 			return { message: next };
 		}
 
-		state.compacting = true;
 		notify(ctx, `远端会话已更换（${detail}），先压缩上下文再继续。`);
 		const finishCompaction = () => {
-			if (states.get(manager) !== state || !state.compacting || refresh(manager) !== state) return false;
+			if (states.get(manager) !== state || !state.compacting) return false;
 			state.compacting = false;
-			return true;
+			return refresh(ctx) === state;
 		};
 		const continueTask = (text: string) => {
 			notify(ctx, text);
@@ -331,9 +365,14 @@ export default function sessionRollover(pi: ExtensionAPI): void {
 	});
 
 	pi.registerCommand(COMMAND, {
-		description: `会话上限自动接续，不限端点（当前会话或全局）：${USAGE}`,
+		description: "会话自动接续",
+		getArgumentCompletions: (prefix) => {
+			const input = normalizeArgs(prefix);
+			const items = COMPLETIONS.filter(item => item.value.startsWith(input));
+			return items.length ? items : null;
+		},
 		handler: async (args, ctx) => {
-			const command = args.trim().toLowerCase().replace(/\s+/g, " ");
+			const command = normalizeArgs(args).trimEnd();
 			const manager = ctx.sessionManager;
 			const global = /^global (on|off|status)$/.exec(command)?.[1];
 			if (global === "on" || global === "off") {
@@ -344,20 +383,24 @@ export default function sessionRollover(pi: ExtensionAPI): void {
 					return;
 				}
 			}
-			let state = refresh(manager);
+			let state = refresh(ctx);
 			if (command === "on" || command === "off") {
 				if (cfg.globalEnabled) {
-					ctx.ui.notify("session-rollover: 全局已启用。要单独设置当前会话，请先执行 /rollover global off。", "warning");
+					ctx.ui.notify("全局已启用，请先执行 /rollover global off", "warning");
 					return;
 				}
 				state = setMode(manager, command === "on" ? "session" : "off");
+				updateFooter(ctx, state);
 			} else if (command && command !== "status" && !global) {
 				ctx.ui.notify(`用法：${USAGE}`, "warning");
 				return;
 			}
+			const status = state.mode === "global" ? "全局已启用" : state.mode === "session" ? "已启用（仅当前会话）" : "已关闭";
+			if (command && command !== "status" && global !== "status") {
+				ctx.ui.notify(`接续：${status}`, "info");
+				return;
+			}
 			const tokens = contextTokens(ctx);
-			const status = state.mode === "global" ? "全局已启用（含子 Agent）"
-				: state.mode === "session" ? "已启用（仅当前会话），全局已关闭" : "已关闭（全局和当前会话）";
 			ctx.ui.notify(
 				[
 					`session-rollover: ${status}`,

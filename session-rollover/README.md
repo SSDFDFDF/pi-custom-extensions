@@ -7,6 +7,10 @@
 - `/rollover on`、`/rollover off`：仅在全局关闭时设置当前会话，重载、新建、恢复或 fork 后不保留局部开关。
 - `/rollover`、`/rollover status` 或 `/rollover global status`：查看当前会话、全局开关和本会话计数。
 
+输入 `/rollover ` 后按 Tab 补全参数。
+
+页脚示例：`↻G 1/3 12/100`。`G` 为全局，`S` 为当前会话；两组数字依次是本轮接续次数和当前标识的成功调用次数。关闭后隐藏。
+
 全局模式优先，生效时取代原有的局部开关。命令对当前会话立即生效；其他已运行的会话在下一轮模型请求开始前或查询状态时刷新，新会话在启动时读取。只共享配置，不共享计数和接续预算。
 
 全局启用时，`client-mimic` 不再让子 Agent 和 fork 继承父会话的标识：每个 Pi 会话都拿到一套完全独立的 root 标识（session、thread、window、installation、claude session、device 全部重新生成，不带 `parent_thread_id`）。这样网关按 session id 统计额度时，子 Agent 不会计入主会话额度，子 Agent 轮换标识也不会连带改变主会话。只改标识，不改 profile 和会话配置；已继承过的会话在下次启动时自动脱离一次，关闭开关不会重新继承。详见 `../client-mimic/README.md` 的“Independent identities while session-rollover is enabled”。

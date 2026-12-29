@@ -226,13 +226,17 @@ function harness({ id = "pi-session", rotate = { rotated: true }, tokens = 10_00
 	const hooks = new Map();
 	const toggles = [];
 	const notices = [];
+	const statuses = [];
 	const sent = [];
 	const aborted = [];
 	let command;
 	const ctx = {
 		sessionManager: { getSessionId: () => id },
 		hasUI: true,
-		ui: { notify: (text, level) => notices.push({ text, level }) },
+		ui: {
+			notify: (text, level) => notices.push({ text, level }),
+			setStatus: (key, text) => statuses.push({ key, text }),
+		},
 		getContextUsage: () => ({ tokens, contextWindow: 272_000, percent: 1 }),
 		abort() { aborted.push(true); },
 		compact,
@@ -241,7 +245,7 @@ function harness({ id = "pi-session", rotate = { rotated: true }, tokens = 10_00
 		getSettings: () => ({ retry: { enabled: true } }),
 		on: (name, handler) => hooks.set(name, handler),
 		events: { emit: (_, data) => toggles.push(data) },
-		registerCommand: (name, options) => { assert.equal(name, "rollover"); command = options.handler; },
+		registerCommand: (name, options) => { assert.equal(name, "rollover"); command = options; },
 		sendUserMessage: (content, options) => sent.push({ content, options }),
 	});
 	if (rotate) {
@@ -253,17 +257,56 @@ function harness({ id = "pi-session", rotate = { rotated: true }, tokens = 10_00
 		});
 	}
 	return {
-		hooks, toggles, notices, sent, ctx, aborted,
-		command: (args) => command(args, ctx),
+		hooks, toggles, notices, statuses, sent, ctx, aborted,
+		complete: command.getArgumentCompletions,
+		command: (args) => command.handler(args, ctx),
 		end: (message, patch = {}) => hooks.get("message_end")({ message }, { ...ctx, ...patch }),
 	};
 }
+
+test("argument completion returns full commands, including normalized global prefixes", () => {
+	const h = harness();
+	const values = prefix => h.complete(prefix)?.map(item => item.value);
+	assert.deepEqual(values(""), ["on", "off", "status", "global on", "global off", "global status"]);
+	assert.deepEqual(values("o"), ["on", "off"]);
+	assert.deepEqual(values("g"), ["global on", "global off", "global status"]);
+	assert.deepEqual(values("  GLOBAL   O"), ["global on", "global off"]);
+	assert.deepEqual(values("global st"), ["global status"]);
+	assert.equal(h.complete("global off extra"), null);
+	assert.equal(existsSync(configPath), false);
+});
+
+test("footer follows calls, continuations and compaction even with notifications disabled", () => {
+	writeFileSync(configPath, JSON.stringify({ globalEnabled: true, notify: false, callLimit: 17, maxContinuations: 5 }));
+	let pending;
+	const h = harness({ compact: callbacks => { pending = callbacks; } });
+	const footer = () => h.statuses.at(-1).text;
+	h.hooks.get("session_start")({}, h.ctx);
+	h.hooks.get("turn_start")({}, h.ctx);
+	h.hooks.get("after_provider_response")({ status: 500 }, h.ctx);
+	assert.deepEqual(h.statuses, [{ key: "rollover", text: "↻G 0/5 0/17" }]);
+	h.hooks.get("after_provider_response")({ status: 200 }, h.ctx);
+	assert.equal(footer(), "↻G 0/5 1/17");
+	h.end(failure(CALL));
+	assert.equal(footer(), "↻G 1/5 0/17");
+	h.end(failure(CONTEXT));
+	assert.equal(footer(), "↻G 2/5 0/17 压缩中");
+	pending.onComplete({ summary: "s" });
+	h.hooks.get("input")({ source: "extension" }, h.ctx);
+	assert.equal(footer(), "↻G 2/5 0/17");
+	h.hooks.get("input")({ source: "interactive" }, h.ctx);
+	assert.equal(footer(), "↻G 0/5 0/17");
+	h.hooks.get("session_shutdown")({}, h.ctx);
+	assert.equal(footer(), undefined);
+	assert.deepEqual(h.notices, []);
+});
 
 test("off by default: no rotation, no rewrite, no compaction, no toggle noise", async () => {
 	const h = harness();
 	h.hooks.get("session_start")({}, h.ctx);
 	for (const arg of ["", "status", "off", "unknown"]) await h.command(arg);
 	assert.deepEqual(h.toggles, []);
+	assert.deepEqual(h.statuses, []);
 	assert.equal(existsSync(configPath), false);
 	let compacted = 0;
 	const result = h.end(failure(CALL), { compact: () => { compacted++; } });
@@ -279,15 +322,18 @@ test("global commands persist only the switch, keep other fields and take preced
 	h.hooks.get("session_start")({}, h.ctx);
 	await h.command("on");
 	h.hooks.get("after_provider_response")({ status: 200 }, h.ctx);
+	assert.equal(h.statuses.at(-1).text, "↻S 0/5 1/17");
 	await h.command("GLOBAL   ON");
+	assert.equal(h.statuses.at(-1).text, "↻G 0/5 1/17");
 	assert.deepEqual(JSON.parse(readFileSync(configPath)), { ...fields, globalEnabled: true });
-	assert.match(h.notices.at(-1).text, /全局已启用/);
+	assert.equal(h.notices.at(-1).text, "接续：全局已启用");
 	await h.command("off");
 	assert.equal(h.notices.at(-1).level, "warning");
 	await h.command("global status");
 	assert.match(h.notices.at(-1).text, /成功调用 1\/17/);
 	assert.deepEqual(h.toggles.map(t => [t.enabled, t.globalEnabled]), [[true, false], [true, true]]);
 	await h.command("global off");
+	assert.equal(h.statuses.at(-1).text, undefined);
 	assert.deepEqual(JSON.parse(readFileSync(configPath)), { ...fields, globalEnabled: false });
 	assert.deepEqual(h.toggles.map(t => [t.enabled, t.globalEnabled]), [[true, false], [true, true], [false, false]]);
 	await h.command("on");
@@ -313,6 +359,7 @@ test("a headless agent starts enabled, keeps its own budget and picks up an exte
 	child.hooks.get("turn_start")({}, child.ctx);
 	assert.deepEqual(child.toggles.map(t => t.enabled), [true, false]);
 	assert.deepEqual(child.notices, []);
+	assert.deepEqual(child.statuses, []);
 });
 
 test("a malformed config is never overwritten and non-boolean values do not opt in", async () => {
@@ -346,6 +393,7 @@ test("disabled, re-enabled and shut down agents ignore stale compaction callback
 		if (action === "shutdown") child.hooks.get("session_shutdown")({}, child.ctx);
 		pending.onComplete({ summary: "stale" });
 		assert.deepEqual(child.sent, [], action);
+		assert.equal(child.statuses.at(-1).text, action === "off then on" ? "↻G 0/3 0/100" : undefined, action);
 	}
 });
 
@@ -393,6 +441,7 @@ test("a session Pi cannot compact continues with the fresh identity; real failur
 		await h.command("on");
 		assert.equal(h.end(failure(CONTEXT)), undefined);
 		assert.equal(h.sent.length, expected, reason);
+		assert.doesNotMatch(h.statuses.at(-1).text, /压缩中/, reason);
 		assert.match(h.notices.at(-1).text, expected ? /没有可压缩的历史.*接续/ : /压缩未完成.*停止自动接续/, reason);
 	}
 });
