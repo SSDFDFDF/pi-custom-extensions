@@ -33,6 +33,7 @@ import process from "node:process";
 import {
 	markSessionLimit,
 	matchSessionLimit,
+	redactContextMessages,
 	SESSION_LIMIT_TOGGLE,
 	withRetryHint,
 	type SessionLimitToggle,
@@ -47,6 +48,7 @@ const LIMIT_LABEL: Record<SessionLimit, string> = {
 	"context-limit": "250K 上下文上限",
 	"round-limit": "100 轮上限",
 	"manual-limit": "会话上限",
+	"credential-block": "密钥/凭据拦截",
 };
 const COMPLETIONS = [
 	["on", "本次开启"],
@@ -182,6 +184,8 @@ interface SessionState {
 	continuations: number;
 	/** 压缩进行中；期间不再响应新的上限错误。 */
 	compacting: boolean;
+	/** 命中密钥拦截后：下次出站模型请求前对上下文中的类密钥字面量做正则脱敏。 */
+	redactContext: boolean;
 	/** 上次成功显示的页脚，避免每轮重复刷新。 */
 	footer?: string;
 }
@@ -212,7 +216,7 @@ export default function sessionRollover(pi: ExtensionAPI): void {
 		if (previous?.mode === mode) return previous;
 		// A scope change must reach subscribers without resetting an active budget.
 		const state = previous && enabled && previous.mode !== "off"
-			? previous : { mode, calls: 0, continuations: 0, compacting: false, footer: previous?.footer };
+			? previous : { mode, calls: 0, continuations: 0, compacting: false, redactContext: previous?.redactContext ?? false, footer: previous?.footer };
 		state.mode = mode;
 		states.set(manager, state);
 		if (previous || enabled) {
@@ -276,9 +280,20 @@ export default function sessionRollover(pi: ExtensionAPI): void {
 	pi.on("input", (event, ctx) => {
 		if (event.source === "extension") return;
 		const state = states.get(ctx.sessionManager);
-		if (!state?.continuations) return;
+		if (!state) return;
+		state.redactContext = false;
+		if (!state.continuations) return;
 		state.continuations = 0;
 		updateFooter(ctx, state);
+	});
+
+	// Only active while this session's guard is on and a credential block occurred.
+	// Redacts outbound context copies only; persisted history and tool pairing stay intact.
+	pi.on("context", (event, ctx) => {
+		const state = states.get(ctx.sessionManager);
+		if (!state || state.mode === "off" || !state.redactContext) return undefined;
+		const messages = redactContextMessages(event.messages);
+		return messages === event.messages ? undefined : { messages };
 	});
 
 	// Track the actual remote session accounting: only successful agent-loop
@@ -299,7 +314,32 @@ export default function sessionRollover(pi: ExtensionAPI): void {
 		const limit = matchSessionLimit(message);
 		if (!limit) return undefined;
 		if (state.continuations >= cfg.maxContinuations) {
-			return stop(ctx, `已连续 ${state.continuations} 次更换远端会话仍收到上限错误`);
+			return stop(ctx, limit === "credential-block"
+				? `已连续 ${state.continuations} 次脱敏后仍被密钥/凭据规则拦截`
+				: `已连续 ${state.continuations} 次更换远端会话仍收到上限错误`);
+		}
+
+		if (limit === "credential-block") {
+			// Pre-forward block: changing session id or compacting cannot remove the
+			// offending literal (and summarization itself would be blocked). Keep the
+			// session/model/mimic identity, redact outbound context on retry.
+			let retry;
+			try {
+				retry = pi.getSettings().retry;
+			} catch {
+				return stop(ctx, "无法读取 Pi 原生重试设置", "error");
+			}
+			if (retry?.enabled === false || (retry?.maxRetries !== undefined && retry.maxRetries < 1)) {
+				state.redactContext = true;
+				return stop(ctx, "触发密钥/凭据拦截且 Pi 原生重试已关闭或次数为零，下一次手动请求仍会脱敏");
+			}
+			state.redactContext = true;
+			state.continuations += 1;
+			updateFooter(ctx, state);
+			const next = { ...message, errorMessage: withRetryHint(String(message.errorMessage ?? "")) };
+			markSessionLimit(message, next);
+			notify(ctx, `触发密钥/凭据拦截，不更换会话标识，将在本次原生重试中对上下文脱敏（第 ${state.continuations}/${cfg.maxContinuations} 次）；请同步修改源文件或测试中的类密钥字面量。`);
+			return { message: next };
 		}
 
 		const callsBeforeRotation = state.calls;

@@ -30,6 +30,7 @@
 本会话累计调用已达 100 次上限，请新开会话继续（前面已合格记录不受影响）
 当前会话上下文已接近 250K 上限，请直接新开一个会话继续（此前已完成的轮次会自动保留计入通过率）
 This session has reached its limit of 100 API calls. Start a new session to continue. Previously approved records are unaffected.
+This session is approaching the context limit of 250K. Start a new session to continue. Completed turns will still count toward your pass rate.
 ```
 
 标准英文调用上限提示（仅空白差异）与中文标准调用上限提示一样按 `call-limit` 处理：达到本地 `callLimit` 或 `compactAtTokens` 时先压缩再接续，未达到时轮换标识后交给 Pi 原生重试一次。其他英文措辞变体与中文变体一样归为 `manual-limit`，轮换后直接压缩接续。
@@ -39,6 +40,29 @@ This session has reached its limit of 100 API calls. Start a new session to cont
 仍会被拒绝的情况：其他数字或单位（如 `1000 轮`、`250M`、`1000 API calls`）、否定陈述、账号配额而非会话上限（如 `Your account has reached...`）、仅要求稍后重试或附带 `or retry later` 等备选分支、`code`/`type` 不是 `invalid_request_error`、嵌套 `error.code` 非空且不等于 `invalid_request_error`、数组包裹的 body、JSON 损坏、以及没有 JSON body 的纯文本。
 
 数字和单位仍限定为 `100 轮`、`100 次` 或 `250K`（不区分 K 的大小写）。
+
+### 密钥/凭据拦截（credential-block）
+
+网关转发前的敏感信息拦截也会被识别（新旧中英文案，例如）：
+
+```
+This request was blocked before forwarding because it may contain a real API key, private key or other credential. Remove or redact it and try again, or start a new session.
+检测到请求包含疑似真实密钥/私钥/凭据，已拦截未转发，请移除或脱敏后重试或新开会话
+本会话已检测到疑似真实密钥或敏感违规内容，后续请求已自动中止；请清理后新开会话继续（账号未受影响）
+```
+
+普通鉴权/限流错误（如 `API key authentication is temporarily unavailable`、`Invalid API key provided`、缺少新开会话/脱敏指令的文案）**不会**被当成密钥拦截。
+
+### 密钥拦截的处理（不走会话上限轮换）
+
+密钥拦截是因为**请求内容**含有类密钥字面量，换 `session_id` 或压缩摘要都不能去掉触发内容（摘要请求本身也会被拦），所以 `credential-block` 单独走以下路径：
+
+1. **不轮换 mimic 标识、不切换模型、不新建会话、不压缩摘要**，保留原会话 ID 和原始错误。
+2. `kun-retry` 同样认领该错误，不追加 `[kun-retry-nl]` 或切换模型。
+3. 开启本会话的出站上下文脱敏：每次 LLM 请求前的 `context` 钩子将消息（工具输出、用户/助手文本、工具调用参数）中的密钥样式子串替换为 `[REDACTED]`，覆盖 PEM 私钥块、`sk-`/`ghp_`/`github_pat_`/`AKIA`/`xox` 等常见前缀、JWT、`Bearer`/`Basic` 认证头、`apiKey`/`secret`/`token`/`password` 等键值赋值（保留环境变量引用、变量赋值和普通占位符）。
+4. **只修改发送给模型的出站副本**，磁盘 JSONL 原始记录、UI 展示和内存会话原记录均保持不变，工具调用与返回配对不受影响。
+5. 交回 Pi 原生重试（需要 `retry.enabled` 且 `maxRetries >= 1`）。同一次用户请求内最多接续 `maxContinuations` 次；达到上限或原生重试不可用时停止，不把错误交回 `kun-retry` 无限重试。
+6. 用户发送新的消息时自动关闭本轮脱敏开关并重置接续预算。模型收到脱敏上下文后应清理源文件/测试中的类密钥字面量（例如改成短占位符），避免下一轮真实工具输出再次带密钥。
 
 ## 匹配后的处理
 

@@ -5,7 +5,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { createJiti } from "jiti";
 import { assistant, bounded, deferred, model, offlineSdk } from "../../stream-tail-guard/test/_runtime.mjs";
-import { CALL, CONTEXT, EN_CALL, PROVIDER, ROUND } from "./_errors.mjs";
+import { CALL, CONTEXT, CREDENTIAL, EN_CALL, EN_CONTEXT, PROVIDER, ROUND } from "./_errors.mjs";
 
 const { canAbortRequest } = await createJiti(import.meta.url).import("../../shared/request-control.ts");
 const root = fileURLToPath(new URL("../../", import.meta.url));
@@ -60,6 +60,7 @@ async function open(t, sdk, plugins, { eventBus, sameId, holdSummary, retry } = 
 			queueMicrotask(async () => {
 				try {
 					request.payload = await options.onPayload?.({ model: requestModel.id, input: [] }, requestModel);
+					request.context = context;
 					await options.onResponse?.({ status: failure ? failure.status ?? 400 : 200, headers: {} }, requestModel);
 					stream.push({ type: "start", partial: assistant(requestModel) });
 					if (summary && holdSummary) {
@@ -146,16 +147,19 @@ test("offline Pi SDK: rotate → compact when reached → continue", async (t) =
 			const status = p.notices.filter((n) => n.text.startsWith("session-rollover:")).at(-1);
 			assert.equal(status, undefined, "status alone must not count as a rotation notice");
 			const first = p.turns()[0].headers["session-id"];
-			p.fail(CALL);
-			await p.prompt("default off");
-			assert.equal(p.retries().length, 1);
+			for (const err of [CALL, EN_CONTEXT, CREDENTIAL]) {
+				const before = p.retries().length;
+				p.fail(err);
+				await p.prompt("default off " + err.slice(0, 12));
+				assert.equal(p.retries().length - before, 1, "one nl retry per prompt");
+				assert.match(p.answers().at(-2).errorMessage, /kun-retry-nl/);
+			}
 			assert.equal(p.session.model.id, "alternate");
-			assert.match(p.answers().at(-2).errorMessage, /kun-retry-nl/);
 			assert.equal(p.turns().at(-1).headers["session-id"], first, "identity untouched");
 			assert.equal(p.compactions().length, 0);
 			assert.equal(p.noticesFor("session-rollover:").length, 0);
 			assert.ok(p.turns().every((r) => r.control), "request ownership intact");
-			assert.equal(p.manager.getEntries().filter((e) => e.customType === "stream_tail_guard_request").length, 3);
+			assert.equal(p.manager.getEntries().filter((e) => e.customType === "stream_tail_guard_request").length, p.turns().length);
 		});
 
 		await t.test(`global mode: every recognized limit rotates, compacts once and continues; guard index ${at}`, async (st) => {
@@ -166,7 +170,7 @@ test("offline Pi SDK: rotate → compact when reached → continue", async (t) =
 			await p.prompt(`/retry-models ${PROVIDER}/alternate`);
 			const errors = [
 				ROUND, ROUND.replace("已达 100 轮上限，", "已达到100轮上限, "),
-				CALL.replace("100 次", "100次"), CONTEXT.replace("250K", "250k"),
+				CALL.replace("100 次", "100次"), CONTEXT.replace("250K", "250k"), EN_CONTEXT,
 			];
 			const identities = new Set();
 			for (const error of errors) {
@@ -282,6 +286,64 @@ test("offline Pi SDK: rotate → compact when reached → continue", async (t) =
 			assert.ok(p.summaries().every((r) => r.control === false));
 		});
 	}
+
+	await t.test("credential block: native retry on same identity with redacted outbound context", async (st) => {
+		const fakeKey = "sk-" + "K9j8H7g6F5d4S3a2P1o9I8u7Y6t5R4e3";
+		for (const plugins of [[guard, "kun-retry", "client-mimic"], ["kun-retry", "client-mimic", guard]]) {
+			const p = await open(st, sdk, plugins);
+			await p.prompt(`/rollover on`);
+			await p.prompt("baseline");
+			// Seed a real assistant toolUse + toolResult pair containing a fake credential,
+			// mirroring a source file read that triggered the gateway block.
+			const idBefore = p.record()?.sessionId;
+			const firstId = p.turns().at(-1).headers["session-id"];
+			const callMsg = { ...assistant(p.session.model), content: [{ type: "toolCall", id: "call_cred_1", name: "bash", arguments: { command: "cat app.go" } }], stopReason: "toolUse" };
+			const resultMsg = { role: "toolResult", toolCallId: "call_cred_1", toolName: "bash", content: [{ type: "text", text: `// Authorization: ${fakeKey}\nconst x = 1;` }], isError: false, timestamp: Date.now() };
+			p.manager.appendMessage(callMsg);
+			p.manager.appendMessage(resultMsg);
+			p.session.agent.state.messages.push(callMsg, resultMsg);
+			p.fail(CREDENTIAL);
+			await p.prompt("Inspect the file above");
+			assert.equal(p.retries().length, 1, "one native retry, no endless nl loop");
+			assert.equal(p.turns().length, 3, "baseline + failed attempt + one retry");
+			const [failed, retried] = p.turns().slice(-2);
+			assert.equal(retried.headers["session-id"], firstId, "session identity unchanged");
+			assert.equal(retried.headers["thread-id"], failed.headers["thread-id"], "thread unchanged");
+			assert.equal(p.record()?.sessionId, idBefore, "mimic identity record unchanged");
+			assert.equal(p.summaries().length, 0, "no compaction summary request");
+			assert.equal(p.compactions().length, 0, "no compaction");
+			const wire = JSON.stringify(retried.context ?? retried.payload);
+			assert.ok(wire.includes("[REDACTED]"), "redacted marker reached provider request");
+			assert.ok(!wire.includes(fakeKey), "credential literal never reached the retry request");
+			assert.ok(wire.includes("call_cred_1"), "tool call/result pairing preserved");
+			const rawJsonl = p.manager.getEntries().find((e) => e.message?.role === "toolResult" && e.message.toolCallId === "call_cred_1");
+			assert.ok(JSON.stringify(rawJsonl).includes(fakeKey), "persisted original tool output untouched");
+			const failedAnswer = p.answers().find((m) => m.errorMessage?.startsWith(CREDENTIAL));
+			assert.ok(failedAnswer, "original gateway error kept");
+			assert.ok(!failedAnswer.errorMessage.includes("kun-retry-nl"), "no extra nl hint");
+			assert.ok(failedAnswer.errorMessage.includes("[session-rollover]"));
+			assert.equal(p.answers().at(-1).stopReason, "stop");
+			assert.equal(p.session.model.id, "chat", "model unchanged");
+		}
+	});
+
+	await t.test("credential block stops cleanly after maxContinuations with no nl handoff", async (st) => {
+		config(guard, { maxContinuations: 2 });
+		st.after(() => config(guard, { globalEnabled: false }));
+		const p = await open(st, sdk, ["kun-retry", guard, "client-mimic"]);
+		await p.prompt("/rollover on");
+		p.fail(CREDENTIAL, CREDENTIAL, CREDENTIAL);
+		await p.prompt("keep blocking");
+		assert.equal(p.turns().length, 3, "initial attempt + two retries, then stop");
+		assert.equal(p.retries().length, 2);
+		assert.equal(new Set(p.turns().map(r => r.headers["session-id"])).size, 1, "never rotated");
+		const last = p.answers().at(-1);
+		assert.equal(last.stopReason, "error");
+		assert.equal(last.errorMessage, CREDENTIAL, "untouched: no nl hint and no rollover tag");
+		assert.ok(p.noticesFor("session-rollover:").some(n => n.text.includes("密钥") && n.text.includes("停止")));
+		await p.prompt("a fresh user request works");
+		assert.equal(p.answers().at(-1).stopReason, "stop");
+	});
 
 	await t.test("global mode: a session Pi cannot compact still continues with the fresh identity", async (st) => {
 		config(guard, { globalEnabled: true });

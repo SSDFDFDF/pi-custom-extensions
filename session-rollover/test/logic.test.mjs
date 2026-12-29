@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { beforeEach, test } from "node:test";
 import { createJiti } from "jiti";
-import { CALL, CONTEXT, EN_CALL, EN_CALL_MESSAGE, PROVIDER, ROUND } from "./_errors.mjs";
+import { CALL, CONTEXT, CREDENTIAL, CREDENTIAL_MESSAGE, CREDENTIAL_ZH, EN_CALL, EN_CALL_MESSAGE, EN_CONTEXT, EN_CONTEXT_MESSAGE, PROVIDER, ROUND } from "./_errors.mjs";
 
 const registry = Symbol.for("pi.client-mimic.rewrite-service-registry");
 let configPath;
@@ -173,6 +173,8 @@ test("recognize English session-limit bodies, including trailing kun-retry-nl te
 		"This session has reached its limit of 100 rounds. Start a new session to continue.",
 		"Current session exceeded 100 turns limit, please open a new session.",
 	]) assert.equal(shared.matchSessionLimit(gatewayError(message)), "round-limit", message);
+	assert.equal(shared.matchSessionLimit(failure(`${EN_CONTEXT} [kun-retry-nl] provider returned error`)), "context-limit");
+	assert.equal(shared.matchSessionLimit(gatewayError(`${EN_CONTEXT_MESSAGE}\n`)), "context-limit");
 	for (const message of [
 		"This session's context is approaching the 250K limit. Start a new session to continue.",
 		"This session is approaching its 250K context limit. Please start a new session to continue.",
@@ -203,6 +205,102 @@ test("a trailing retry hint still leaves the first complete body readable", () =
 	assert.equal(shared.matchSessionLimit(failure(`${CALL}\n\n{"code":"server_error"}`)), "call-limit");
 	assert.equal(shared.matchSessionLimit(failure(`${CONTEXT}\n\n{"code":"server_error"}`)), "context-limit");
 });
+
+test("recognize credential blocks in new English and legacy Chinese wording", () => {
+	const tagged = `${CREDENTIAL} [kun-retry-nl] provider returned error; treating no-limit mode (any error) as retryable.`;
+	assert.equal(shared.matchSessionLimit(failure(tagged)), "credential-block");
+	assert.equal(shared.matchSessionLimit(failure(CREDENTIAL_ZH)), "credential-block");
+	assert.equal(shared.matchSessionLimit(failure(`Error: ${CREDENTIAL}`)), "credential-block");
+	const nested = JSON.stringify({ error: { type: "invalid_request_error", message: CREDENTIAL_MESSAGE } });
+	assert.equal(shared.matchSessionLimit(failure(`jcpx-tmp API error (400): ${nested}`)), "credential-block");
+	assert.equal(shared.matchSessionLimit(gatewayError("本会话已检测到疑似真实密钥或敏感违规内容，后续请求已自动中止；请清理后新开会话继续（账号未受影响）")), "credential-block");
+	for (const message of [
+		"This request was blocked because it contains a private key. Remove or redact it and try again, or start a new session.",
+		"Request blocked: suspected API key detected. Please redact it or open a new session.",
+	]) assert.equal(shared.matchSessionLimit(gatewayError(message)), "credential-block", message);
+	for (const message of [
+		"API key authentication is temporarily unavailable",
+		"Invalid API key provided",
+		"API Key 所属分组已删除",
+		"Failed to validate API key",
+		"This request may contain an API key",
+		"Remove the API key from your request and try again.",
+	]) assert.equal(shared.matchSessionLimit(gatewayError(message)), undefined, message);
+});
+
+test("redactCredentials masks key-like literals without touching code structure", () => {
+	const fakeKey = "sk-" + "A1b2C3d4E5f6G7h8I9j0K1l2";
+	const source = [
+		`const apiKey = "${fakeKey}";`,
+		`// Authorization: Bearer ${fakeKey}`,
+		"-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA1234567890\n-----END RSA PRIVATE KEY-----",
+		"token = \"ghp_abcdefghijklmnopqrstuvwxyz0123\"",
+		"aws = AKIAIOSFODNN7EXAMPLE",
+		"jwt = eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature123456",
+		"const url = process.env.API_KEY_URL;",
+		"password = validatePasswordInput",
+		'apiKey: "<REDACTED>"',
+		'placeholder = "API_KEY"',
+	].join("\n");
+	const { text, redactions } = shared.redactCredentials(source);
+	assert.ok(redactions >= 6, `redactions=${redactions}`);
+	assert.ok(!text.includes(fakeKey));
+	assert.ok(!text.includes("MIIEpAIBAAKCAQEA"));
+	assert.ok(!text.includes("ghp_abcdefghijklmnopqrstuvwxyz"));
+	assert.ok(!text.includes("AKIAIOSFODNN7EXAMPLE"));
+	assert.ok(!text.includes("eyJhbGciOiJIUzI1NiIs"));
+	assert.ok(text.includes("process.env.API_KEY_URL"), "variable references are kept");
+	assert.ok(text.includes("validatePasswordInput"), "identifier assignments are kept");
+	assert.ok(text.includes('"<REDACTED>"') && text.includes('"API_KEY"'), "placeholders are kept");
+	assert.ok(text.includes("const apiKey") && text.includes("token =") && text.includes("// Authorization:"), "structure kept");
+	assert.equal(shared.redactCredentials(text).redactions, 0, "idempotent");
+});
+
+test("credential block retries without rotation and redacts the next outbound context", async () => {
+	let rotations = 0;
+	const h = harness({ rotate: { rotated: true, get ok() { rotations++; return true; } } });
+	h.hooks.get("session_start")({}, h.ctx);
+	await h.command("on");
+	assert.ok(typeof h.hooks.get("context") === "function", "context hook registered");
+	const result = h.end(failure(taggedCredential()));
+	assert.ok(result?.message, "rewritten for native retry");
+	assert.equal(rotations, 0, "identity is not rotated on credential blocks");
+	assert.equal(h.aborted.length, 0, "native retry is used rather than abort");
+	assert.equal(h.sent.length, 0, "no continuation follow-up");
+
+	const key = "sk-" + "Z9y8X7w6V5u4T3s2R1q0P9o8";
+	const messages = [
+		{ role: "user", content: [{ type: "text", text: "read this" }] },
+		{ role: "assistant", content: [{ type: "toolCall", id: "t1", name: "bash", arguments: { cmd: `echo ${key}` } }], stopReason: "toolUse" },
+		{ role: "toolResult", toolCallId: "t1", content: [{ type: "text", text: `output ${key}` }] },
+	];
+	const first = await h.hooks.get("context")({ type: "context", messages }, h.ctx);
+	assert.ok(first?.messages, "redacted messages returned");
+	assert.ok(JSON.stringify(first.messages).includes("[REDACTED]"));
+	assert.ok(!JSON.stringify(first.messages).includes(key), "key removed from outbound context");
+	assert.ok(JSON.stringify(messages).includes(key), "in-memory input untouched");
+
+	// A new user message clears the redaction flag until another credential block.
+	h.hooks.get("input")({ source: "interactive" }, h.ctx);
+	const afterInput = await h.hooks.get("context")({ type: "context", messages }, h.ctx);
+	assert.equal(afterInput, undefined, "no redaction after a fresh user request");
+});
+
+test("credential block respects maxContinuations budget and off switch", async () => {
+	const h = harness();
+	h.hooks.get("session_start")({}, h.ctx);
+	assert.equal(h.end(failure(CREDENTIAL)), undefined, "off by default");
+	await h.command("on");
+	for (let i = 0; i < 3; i++) assert.ok(h.end(failure(CREDENTIAL))?.message);
+	assert.equal(h.end(failure(CREDENTIAL)), undefined, "fourth one stops");
+	assert.equal(h.aborted.length, 1);
+	assert.match(h.notices.at(-1).text, /密钥|凭据|拦截/);
+	assert.ok(!h.notices.at(-1).text.includes("更换远端会话"));
+});
+
+function taggedCredential() {
+	return `${CREDENTIAL} [kun-retry-nl] provider returned error; treating no-limit mode (any error) as retryable.`;
+}
 
 test("retry hint keeps the original error and is idempotent", () => {
 	const hinted = shared.withRetryHint(CALL);

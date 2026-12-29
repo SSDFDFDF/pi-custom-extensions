@@ -32,8 +32,8 @@ export interface SessionLimitToggle {
 
 const INVALID_REQUEST = "invalid_request_error";
 
-/** Recognized session-limit classes. */
-export type SessionLimitKind = "call-limit" | "context-limit" | "round-limit" | "manual-limit";
+/** Recognized session-limit classes, plus gateway credential blocks. */
+export type SessionLimitKind = "call-limit" | "context-limit" | "round-limit" | "manual-limit" | "credential-block";
 
 // Match the whole limit clause and the instruction, not numbers in arbitrary provider text.
 const TRAILING_NOTE = /[。.!！]?(?:（[^（）]*）|\([^()]*\))[。.!！]?$/u;
@@ -49,7 +49,7 @@ const EN_SUBJECT = String.raw`(?:(?:this|the)\s+(?:current\s+)?|current\s+)sessi
 const EN_VERB = String.raw`(?:has\s+(?:already\s+|now\s+)?)?(?:reached|exceeded|hit)`;
 const EN_APPROACH = String.raw`(?:is\s+(?:now\s+)?(?:approaching|near|close\s+to)|${EN_VERB})`;
 const EN_NEW_SESSION = String.raw`(?:please\s+|directly\s+)*(?:start|open|create)\s+(?:a\s+)?new\s+session(?:\s+to\s+continue(?:\s+(?:the\s+)?(?:task|conversation|work))?)?`;
-const EN_REASSURANCE = String.raw`(?:previously\s+approved\s+records\s+are\s+unaffected|previous(?:ly)?\s+(?:approved\s+)?(?:records|rounds?|messages?|history)\s+(?:are\s+)?(?:unaffected|preserved|retained))`;
+const EN_REASSURANCE = String.raw`(?:previously\s+approved\s+records\s+are\s+unaffected|previous(?:ly)?\s+(?:approved\s+)?(?:records|rounds?|messages?|history)\s+(?:are\s+)?(?:unaffected|preserved|retained)|completed\s+turns?\s+(?:will\s+still\s+count|still\s+count)(?:\s+toward\s+your\s+pass\s+rate)?)`;
 const EN_ROUND_LIMIT = new RegExp(String.raw`^${EN_SUBJECT}\s+${EN_VERB}\s+(?:its\s+|the\s+)?(?:limit\s+of\s+)?100[\s-]*(?:rounds?|turns?)(?:\s+(?:limit|cap))?$`, "i");
 const EN_CALL_PATTERN = new RegExp(String.raw`^${EN_SUBJECT}\s+${EN_VERB}\s+(?:its\s+|the\s+)?(?:limit\s+of\s+)?100[\s-]*(?:api[\s-]+)?calls?(?:\s+(?:limit|cap))?$`, "i");
 const EN_CONTEXT_PATTERN = new RegExp(String.raw`^${EN_SUBJECT}(?:'s)?\s+(?:context(?:\s+window)?\s+)?${EN_APPROACH}\s+(?:its\s+|the\s+)?(?:context\s+)?(?:limit\s+of\s+)?250\s*k(?:\s*tokens?)?(?:\s+context)?(?:\s+(?:limit|cap))?$`, "i");
@@ -158,6 +158,122 @@ function readInvalidRequestMessage(body: unknown): string | undefined {
 	return undefined;
 }
 
+// Credential redaction rules applied to outbound model context after a gateway block.
+// Only the secret value itself is replaced with [REDACTED]; surrounding syntax,
+// tool names and identifiers stay intact so the model can locate and fix the file.
+const ASSIGNMENT_RE = /\b(?:api[_-]?key|secret(?:[_-]?key)?|access[_-]?token|auth[_-]?token|password|passwd|private[_-]?key)\b\s*[:=]\s*(?:"([^"\n]{6,})"|'([^'\n]{6,})'|((?=.*\d)[A-Za-z0-9_+/.=-]{16,}))/giu;
+const BEARER_RE = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{12,}/giu;
+const LITERAL_RULES = [
+	// PEM private keys (including multi-line bodies).
+	/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/gu,
+	// Provider key prefixes: sk-..., ghp_/gho_/ghu_/ghs_/ghr_, github_pat_, AKIA..., xoxb-...
+	/\b(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,})\b/gu,
+	// JWTs (three base64url segments).
+	/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{6,}\b/gu,
+];
+
+function isPlaceholderValue(value: string): boolean {
+	return /\[REDACTED\]/iu.test(value) || /^(?:redacted|<[^>]+>|x+|-+)$/iu.test(value) || /^\$?[A-Z_][A-Z0-9_.]*$/u.test(value);
+}
+
+/** Replace credential-like literals in a string with [REDACTED]. Idempotent. */
+export function redactCredentials(input: string): { text: string; redactions: number } {
+	let text = input;
+	let redactions = 0;
+	text = text.replace(ASSIGNMENT_RE, (match, dq: string | undefined, sq: string | undefined) => {
+		const value = dq ?? sq ?? "";
+		if (isPlaceholderValue(value)) return match;
+		redactions++;
+		if (dq !== undefined) return match.replace(`"${dq}"`, '"[REDACTED]"');
+		if (sq !== undefined) return match.replace(`'${sq}'`, "'[REDACTED]'");
+		const sep = match.indexOf("=");
+		const colon = match.indexOf(":");
+		const cut = sep !== -1 ? sep : colon;
+		return `${match.slice(0, cut + 1)}[REDACTED]`;
+	});
+	for (const re of LITERAL_RULES) {
+		text = text.replace(re, () => {
+			redactions++;
+			return "[REDACTED]";
+		});
+	}
+	text = text.replace(BEARER_RE, (_match, scheme: string) => {
+		redactions++;
+		return `${scheme} [REDACTED]`;
+	});
+	return { text, redactions };
+}
+
+function redactValue(value: unknown): { value: unknown; changed: boolean } {
+	if (typeof value === "string") {
+		const r = redactCredentials(value);
+		return { value: r.text, changed: r.redactions > 0 };
+	}
+	if (Array.isArray(value)) {
+		let changed = false;
+		const next = value.map((item) => {
+			const r = redactValue(item);
+			if (r.changed) changed = true;
+			return r.value;
+		});
+		return { value: changed ? next : value, changed };
+	}
+	if (value && typeof value === "object") {
+		let changed = false;
+		const next: Record<string, unknown> = {};
+		for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+			const r = redactValue(item);
+			next[key] = r.value;
+			if (r.changed) changed = true;
+		}
+		return { value: changed ? next : value, changed };
+	}
+	return { value, changed: false };
+}
+
+/** Redact credential-like literals in outbound context messages without mutating inputs. */
+export function redactContextMessages<T>(messages: T[]): T[] {
+	let changed = false;
+	const next = messages.map((m) => {
+		if (!m || typeof m !== "object") return m;
+		const msg = m as Record<string, unknown>;
+		// Never rewrite the system prompt (it may intentionally contain docs about keys).
+		if (msg.role === "system") return m;
+		const r = redactValue(msg.content);
+		// Tool call arguments are strings/JSON too.
+		const args = msg.arguments ? redactValue(msg.arguments) : { value: undefined, changed: false };
+		if (!r.changed && !args.changed) return m;
+		changed = true;
+		const out: Record<string, unknown> = { ...msg, content: r.value };
+		if (args.changed) out.arguments = args.value;
+		return out as T;
+	});
+	return changed ? next : messages;
+}
+
+// Gateway pre-forward credential blocks: reject unambiguous non-key errors
+// (auth service overload, bad provider API key, deleted group) by requiring
+// explicit credential-content wording plus redact-or-new-session instruction.
+const CREDENTIAL_SUBJECT = String.raw`(?:real\s+)?(?:api[\s-]+key|private[\s-]+key|credential|credentials|secret|token|密钥|私钥|凭据)`;
+
+function isCredentialBlock(text: string): boolean {
+	const normalized = text.trim().replace(/\s+/gu, " ");
+	// Chinese gateway wordings observed in history and variants.
+	const zhRedactOrNew = /(?:移除|删除|脱敏|清理)[^。.;；]{0,12}(?:重试|或|后)?[^。.;；]{0,12}(?:新开会话|新开一个会话|新建会话)|请(?:清理|脱敏)[^。.;；]{0,12}后?新开会话/u;
+	if (zhRedactOrNew.test(normalized) && /(?:疑似)?真实(?:的)?(?:密钥|私钥|凭据)|疑似真实密钥|真实密钥\/私钥\/凭据|敏感违规内容/u.test(normalized)
+		&& /(?:拦截|中止|阻断|包含|检测)/u.test(normalized)) {
+		return true;
+	}
+	// English wording: must mention a credential class AND either redaction + retry
+	// or an explicit new-session instruction.
+	const hasCred = new RegExp(String.raw`(?:real\s+)?${CREDENTIAL_SUBJECT}|private key`, "iu").test(normalized);
+	if (!hasCred || !/blocked|intercepted|redact|credential|suspected/iu.test(normalized)) return false;
+	const redactInstruction = /\b(?:remove|redact|delete|clean|sanitize)\b[^.;]*\b(?:try again|retry|or|and)\b/iu.test(normalized);
+	const newSession = /\b(?:or\s+|and\s+|please\s+)?(?:start|open|create)\s+(?:a\s+)?new\s+session\b/iu.test(normalized);
+	const mentionsBlock = /\bblock(?:ed|s)?\b|intercepted|\bsuspected\s+(?:real\s+)?(?:api|private)\s+key/iu.test(normalized);
+	return mentionsBlock && hasCred && (redactInstruction || newSession);
+}
+
 /**
  * A recognized session limit from any provider or endpoint: an assistant failure
  * whose body is an `invalid_request_error` carrying one of the gateway limit
@@ -180,6 +296,7 @@ export function matchSessionLimit(message: {
 	if (body === undefined) return;
 	const text = readInvalidRequestMessage(body);
 	if (text === undefined) return;
+	if (isCredentialBlock(text)) return "credential-block";
 	const main = text.trim().replace(TRAILING_NOTE, "");
 	if (/\d\s+\d/u.test(main)) return; // Never turn "1 00" into "100".
 	const reason = NEW_SESSION.exec(main.replace(/\s+/gu, ""))?.[1];
