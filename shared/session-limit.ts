@@ -324,8 +324,8 @@ export function isSessionLimitMarked(message: unknown): boolean {
 export const RETRYABLE_HINT = "provider returned error";
 export const SESSION_LIMIT_TAG = "[session-rollover]";
 
-/** Keep the gateway's original error and ask Pi for one native retry. */
+/** Both retry paths use the same hint; a credential block does not rotate the identity. */
 export function withRetryHint(errorMessage: string): string {
 	if (errorMessage.includes(SESSION_LIMIT_TAG) && errorMessage.includes(RETRYABLE_HINT)) return errorMessage;
-	return `${errorMessage}\n\n${SESSION_LIMIT_TAG} ${RETRYABLE_HINT}; remote session identity rotated, retrying once with a fresh session.`;
+	return `${errorMessage}\n\n${SESSION_LIMIT_TAG} ${RETRYABLE_HINT}; native retry requested.`;
 }

@@ -1,6 +1,6 @@
 # session-rollover
 
-处理会话上限错误。**默认关闭**。**不限端点和 provider**，按正则识别会话上限，命中后自动更换标识、压缩并接续。
+**默认关闭，不限端点和 provider。** 命中会话上限后，更换远端会话标识，再根据上限类型和本地计数选择原生重试或压缩后接续。命中凭据拦截时只对本轮出站上下文脱敏，不更换标识、不压缩。两条路径共用本轮接续预算。
 
 - `/rollover global on`：持久开启。所有加载本扩展且共用同一配置目录的会话（包括子 Agent）都启用，不需要逐个执行命令。
 - `/rollover global off`：关闭全局模式，按全局设置启用的会话恢复原有重试策略。
@@ -105,7 +105,7 @@ This request was blocked before forwarding because it may contain a real API key
 
 ## 与其他插件的关系
 
-- 部署时须同时保留同级的 `../shared/session-limit.ts`，它提供与 `kun-retry` 共用的识别规则。
+- 部署时保留 `session-rollover/` 下的 `index.ts`（事件与命令）、`config.ts`（配置读写）、`service.ts`（可选服务适配），以及 `../shared/session-limit.ts`（与 `kun-retry` 共用的识别规则）。
 - 不新开 Pi 会话，不安装请求中间件，不接管压缩实现，不修改 `client-mimic` 的 profile。
 - 需要 `client-mimic` 提供会话标识轮换；版本过旧、不支持轮换时会明确报错并停止。
 - 全局启用时会让 `client-mimic` 放弃父会话标识继承（见上）。

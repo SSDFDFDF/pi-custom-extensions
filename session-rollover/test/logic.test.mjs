@@ -256,15 +256,19 @@ test("redactCredentials masks key-like literals without touching code structure"
 	assert.equal(shared.redactCredentials(text).redactions, 0, "idempotent");
 });
 
-test("credential block retries without rotation and redacts the next outbound context", async () => {
-	let rotations = 0;
-	const h = harness({ rotate: { rotated: true, get ok() { rotations++; return true; } } });
-	h.hooks.get("session_start")({}, h.ctx);
-	await h.command("on");
+test("credential block retries without rotation and redacts the next outbound context", async (t) => {
+	const rotate = t.mock.fn(() => ({ rotated: true }));
+	const h = await enabledHarness({ rotate });
 	assert.ok(typeof h.hooks.get("context") === "function", "context hook registered");
-	const result = h.end(failure(taggedCredential()));
+	const message = failure(taggedCredential());
+	const result = h.end(message);
 	assert.ok(result?.message, "rewritten for native retry");
-	assert.equal(rotations, 0, "identity is not rotated on credential blocks");
+	assert.ok(result.message.errorMessage.startsWith(message.errorMessage));
+	assert.ok(result.message.errorMessage.includes(shared.RETRYABLE_HINT));
+	assert.doesNotMatch(result.message.errorMessage, /identity rotated|fresh session/);
+	assert.equal(shared.isSessionLimitMarked(message), true);
+	assert.equal(shared.isSessionLimitMarked(result.message), true);
+	assert.equal(rotate.mock.callCount(), 0, "identity is not rotated on credential blocks");
 	assert.equal(h.aborted.length, 0, "native retry is used rather than abort");
 	assert.equal(h.sent.length, 0, "no continuation follow-up");
 
@@ -320,7 +324,13 @@ test("marks are per object, never text", () => {
 	assert.equal(shared.isSessionLimitMarked(CALL), false);
 });
 
-function harness({ id = "pi-session", rotate = { rotated: true }, tokens = 10_000, compact } = {}) {
+function harness({
+	id = "pi-session",
+	rotate = () => ({ rotated: true }),
+	getSettings = () => ({ retry: { enabled: true } }),
+	tokens = 10_000,
+	compact,
+} = {}) {
 	const hooks = new Map();
 	const toggles = [];
 	const notices = [];
@@ -340,7 +350,7 @@ function harness({ id = "pi-session", rotate = { rotated: true }, tokens = 10_00
 		compact,
 	};
 	rollover({
-		getSettings: () => ({ retry: { enabled: true } }),
+		getSettings,
 		on: (name, handler) => hooks.set(name, handler),
 		events: { emit: (_, data) => toggles.push(data) },
 		registerCommand: (name, options) => { assert.equal(name, "rollover"); command = options; },
@@ -351,7 +361,7 @@ function harness({ id = "pi-session", rotate = { rotated: true }, tokens = 10_00
 			version: 1,
 			activeProfile: () => "test",
 			ownsSession: manager => manager === ctx.sessionManager,
-			rotateSessionIdentity: () => rotate,
+			rotateSessionIdentity: rotate,
 		});
 	}
 	return {
@@ -360,6 +370,13 @@ function harness({ id = "pi-session", rotate = { rotated: true }, tokens = 10_00
 		command: (args) => command.handler(args, ctx),
 		end: (message, patch = {}) => hooks.get("message_end")({ message }, { ...ctx, ...patch }),
 	};
+}
+
+async function enabledHarness(options) {
+	const h = harness(options);
+	h.hooks.get("session_start")({}, h.ctx);
+	await h.command("on");
+	return h;
 }
 
 test("argument completion returns full commands, including normalized global prefixes", () => {
@@ -399,6 +416,16 @@ test("footer follows calls, continuations and compaction even with notifications
 	assert.deepEqual(h.notices, []);
 });
 
+test("a stale UI cannot interrupt recovery or cache a failed footer update", async () => {
+	const h = await enabledHarness();
+	const stale = () => { throw new Error("disposed UI"); };
+	const result = h.end(failure(CALL), { ui: { notify: stale, setStatus: stale } });
+	assert.ok(result.message);
+	assert.equal(h.statuses.at(-1).text, "↻S 0/3 0/100");
+	h.hooks.get("turn_start")({}, h.ctx);
+	assert.equal(h.statuses.at(-1).text, "↻S 1/3 0/100");
+});
+
 test("off by default: no rotation, no rewrite, no compaction, no toggle noise", async () => {
 	const h = harness();
 	h.hooks.get("session_start")({}, h.ctx);
@@ -416,9 +443,7 @@ test("off by default: no rotation, no rewrite, no compaction, no toggle noise", 
 test("global commands persist only the switch, keep other fields and take precedence over local commands", async () => {
 	const fields = { callLimit: 17, maxContinuations: 5, extra: { preserve: true } };
 	writeFileSync(configPath, JSON.stringify(fields));
-	const h = harness();
-	h.hooks.get("session_start")({}, h.ctx);
-	await h.command("on");
+	const h = await enabledHarness();
 	h.hooks.get("after_provider_response")({ status: 200 }, h.ctx);
 	assert.equal(h.statuses.at(-1).text, "↻S 0/5 1/17");
 	await h.command("GLOBAL   ON");
@@ -474,6 +499,44 @@ test("a malformed config is never overwritten and non-boolean values do not opt 
 	assert.deepEqual(h.toggles, []);
 });
 
+test("turn_start picks up config repair and deletion without recreating the file", () => {
+	const h = harness();
+	writeFileSync(configPath, "{broken");
+	h.hooks.get("session_start")({}, h.ctx);
+	writeFileSync(configPath, JSON.stringify({ globalEnabled: true, callLimit: 12 }));
+	h.hooks.get("turn_start")({}, h.ctx);
+	assert.equal(h.statuses.at(-1).text, "↻G 0/3 0/12");
+	rmSync(configPath);
+	h.hooks.get("turn_start")({}, h.ctx);
+	assert.deepEqual(h.toggles.map(t => t.enabled), [true, false]);
+	assert.equal(h.statuses.at(-1).text, undefined);
+	assert.equal(existsSync(configPath), false);
+});
+
+test("numeric config keeps existing conversion, flooring and fallback rules", async () => {
+	const h = harness();
+	for (const [value, expected] of [["5.9", 5], [1.1, 1], [true, 1], [false, 100], ["", 100], [-1, 100], [0.9, 100]]) {
+		writeFileSync(configPath, JSON.stringify({ globalEnabled: true, callLimit: value }));
+		await h.command("status");
+		assert.equal(h.statuses.at(-1).text, `↻G 0/3 0/${expected}`, JSON.stringify(value));
+	}
+});
+
+test("switching scope preserves pending compaction; only its first callback continues", async () => {
+	let pending;
+	const h = await enabledHarness({ compact: callbacks => { pending = callbacks; } });
+	h.end(failure(CONTEXT));
+	await h.command("global on");
+	assert.equal(h.statuses.at(-1).text, "↻G 1/3 0/100 压缩中");
+	writeFileSync(configPath, JSON.stringify({ globalEnabled: true, continuePrompt: "updated" }));
+	pending.onComplete({ summary: "first" });
+	pending.onComplete({ summary: "duplicate" });
+	pending.onError(new Error("late failure"));
+	assert.deepEqual(h.sent.map(s => s.content), ["updated"]);
+	assert.match(h.notices.at(-1).text, /压缩完成/);
+	assert.equal(h.statuses.at(-1).text, "↻G 1/3 0/100");
+});
+
 test("disabled, re-enabled and shut down agents ignore stale compaction callbacks", async () => {
 	const main = harness();
 	main.hooks.get("session_start")({}, main.ctx);
@@ -497,16 +560,11 @@ test("disabled, re-enabled and shut down agents ignore stale compaction callback
 
 test("round caps and regex-only matches rotate, compact and continue even below the call thresholds", async () => {
 	const order = [];
-	const h = harness({
+	const h = await enabledHarness({
 		tokens: 30_000,
+		rotate: () => { order.push("rotate"); return { rotated: true }; },
 		compact: callbacks => { order.push("compact"); callbacks.onComplete({ summary: "s" }); },
 	});
-	globalThis[Symbol.for("pi.client-mimic.rewrite-service-registry")].get("pi-session").rotateSessionIdentity = () => {
-		order.push("rotate");
-		return { rotated: true };
-	};
-	h.hooks.get("session_start")({}, h.ctx);
-	await h.command("on");
 	const limits = [
 		[failure(ROUND), /100 轮上限/],
 		[gatewayError("本会话已达到100轮上限,请新开会话继续"), /100 轮上限/],
@@ -534,9 +592,7 @@ test("a session Pi cannot compact continues with the fresh identity; real failur
 		["Compaction cancelled", 0],
 		["Summarization failed: 500", 0],
 	]) {
-		const h = harness({ tokens: 250_000, compact: callbacks => callbacks.onError(new Error(reason)) });
-		h.hooks.get("session_start")({}, h.ctx);
-		await h.command("on");
+		const h = await enabledHarness({ tokens: 250_000, compact: callbacks => callbacks.onError(new Error(reason)) });
 		assert.equal(h.end(failure(CONTEXT)), undefined);
 		assert.equal(h.sent.length, expected, reason);
 		assert.doesNotMatch(h.statuses.at(-1).text, /压缩中/, reason);
@@ -544,12 +600,61 @@ test("a session Pi cannot compact continues with the fresh identity; real failur
 	}
 });
 
-test("call limit below thresholds: rotate, then one native retry with the original error kept", async () => {
-	const h = harness({ tokens: 30_000 });
-	h.hooks.get("session_start")({}, h.ctx);
-	await h.command("on");
+test("missing or throwing context usage leaves the token count unknown", async () => {
+	const h = await enabledHarness();
+	for (const getContextUsage of [() => null, () => ({ tokens: null }), () => { throw new Error("not ready"); }]) {
+		assert.ok(h.end(failure(CALL), { getContextUsage }).message);
+		assert.match(h.notices.at(-1).text, /上下文 未知 tokens/);
+	}
+});
+
+test("unreadable native retry settings stop both retry paths before changing state", async (t) => {
+	const rotate = t.mock.fn(() => ({ rotated: true }));
+	const h = await enabledHarness({ rotate, getSettings: () => { throw new Error("unavailable"); } });
+	for (const error of [CALL, CREDENTIAL]) {
+		const message = failure(error);
+		assert.equal(h.end(message), undefined);
+		assert.equal(shared.isSessionLimitMarked(message), false);
+		assert.equal(h.notices.at(-1).level, "error");
+		assert.match(h.notices.at(-1).text, /无法读取 Pi 原生重试设置/);
+	}
+	assert.equal(h.aborted.length, 2);
+	assert.equal(rotate.mock.callCount(), 0);
+	assert.equal(h.statuses.at(-1).text, "↻S 0/3 0/100");
+});
+
+test("disabled native retry keeps redaction only until the next user input", async () => {
+	const h = await enabledHarness({ getSettings: () => ({ retry: { maxRetries: 0 } }) });
+	const messages = [{ role: "user", content: "Bearer " + "example".repeat(2) }];
+	const context = () => h.hooks.get("context")({ messages }, h.ctx);
+	assert.equal(h.end(failure(CREDENTIAL)), undefined);
+	assert.equal(h.aborted.length, 1);
+	assert.match(h.notices.at(-1).text, /脱敏仅在本轮有效/);
+	assert.equal(h.statuses.at(-1).text, "↻S 0/3 0/100");
+	assert.match(context().messages[0].content, /\[REDACTED\]/);
+	h.hooks.get("input")({ source: "interactive" }, h.ctx);
+	assert.equal(context(), undefined);
+});
+
+test("hitting either exact call-limit threshold compacts without consulting retry settings", async (t) => {
+	writeFileSync(configPath, JSON.stringify({ callLimit: 1, compactAtTokens: 500 }));
+	const getSettings = t.mock.fn();
+	for (const tokens of [499, 500]) {
+		const h = await enabledHarness({ tokens, getSettings, compact: options => options.onComplete({ summary: "ok" }) });
+		if (tokens === 499) h.hooks.get("after_provider_response")({ status: 200 }, h.ctx);
+		assert.equal(h.end(failure(CALL)), undefined);
+		assert.equal(h.sent.length, 1);
+	}
+	assert.equal(getSettings.mock.callCount(), 0);
+});
+
+test("call limit below thresholds: rotate, then one native retry with the original error kept", async (t) => {
+	const rotate = t.mock.fn(() => ({ rotated: true }));
+	const h = await enabledHarness({ tokens: 30_000, rotate });
 	const message = failure(CALL);
 	const result = h.end(message);
+	assert.equal(rotate.mock.callCount(), 1);
+	assert.equal(rotate.mock.calls[0].arguments[0], h.ctx.sessionManager);
 	assert.equal(result.message.errorMessage.startsWith(CALL), true);
 	assert.ok(result.message.errorMessage.includes(shared.RETRYABLE_HINT));
 	assert.equal(shared.isSessionLimitMarked(message), true, "original object marked for Pi's in-place copy");
@@ -561,17 +666,11 @@ test("call limit below thresholds: rotate, then one native retry with the origin
 
 test("rotation happens before compaction, and compaction is followed by one continuation", async () => {
 	const order = [];
-	const h = harness({
+	const h = await enabledHarness({
 		tokens: 250_138,
-		rotate: { rotated: true, order },
+		rotate: () => { order.push("rotate"); return { rotated: true }; },
 		compact: (options) => { order.push("compact"); options.onComplete({ summary: "s" }); },
 	});
-	globalThis[Symbol.for("pi.client-mimic.rewrite-service-registry")].get("pi-session").rotateSessionIdentity = () => {
-		order.push("rotate");
-		return { rotated: true };
-	};
-	h.hooks.get("session_start")({}, h.ctx);
-	await h.command("on");
 	assert.equal(h.end(failure(CONTEXT)), undefined);
 	assert.deepEqual(order, ["rotate", "compact"]);
 	assert.equal(h.sent.length, 1);
@@ -581,25 +680,19 @@ test("rotation happens before compaction, and compaction is followed by one cont
 });
 
 test("a rejected rotation, a failed compaction and an exhausted budget all stop without retrying", async () => {
-	const rejected = harness({ rotate: { rotated: false, reason: "lock timeout" } });
-	rejected.hooks.get("session_start")({}, rejected.ctx);
-	await rejected.command("on");
+	const rejected = await enabledHarness({ rotate: () => ({ rotated: false, reason: "lock timeout" }) });
 	assert.equal(rejected.end(failure(CALL)), undefined);
 	assert.match(rejected.notices.at(-1).text, /lock timeout/);
 	assert.equal(rejected.notices.at(-1).level, "error");
 	assert.deepEqual(rejected.sent, []);
 	assert.equal(rejected.aborted.length, 1);
 
-	const failed = harness({ tokens: 250_000, compact: (options) => options.onError(new Error("Compaction cancelled")) });
-	failed.hooks.get("session_start")({}, failed.ctx);
-	await failed.command("on");
+	const failed = await enabledHarness({ tokens: 250_000, compact: (options) => options.onError(new Error("Compaction cancelled")) });
 	failed.end(failure(CONTEXT));
 	assert.deepEqual(failed.sent, []);
 	assert.match(failed.notices.at(-1).text, /Compaction cancelled/);
 
-	const exhausted = harness();
-	exhausted.hooks.get("session_start")({}, exhausted.ctx);
-	await exhausted.command("on");
+	const exhausted = await enabledHarness();
 	for (let i = 0; i < 3; i++) assert.ok(exhausted.end(failure(CALL)).message);
 	assert.equal(exhausted.end(failure(CALL)), undefined);
 	assert.match(exhausted.notices.at(-1).text, /停止自动接续/);
@@ -607,9 +700,7 @@ test("a rejected rotation, a failed compaction and an exhausted budget all stop 
 });
 
 test("a new user request resets the budget; extension-sent continuations do not", async () => {
-	const h = harness();
-	h.hooks.get("session_start")({}, h.ctx);
-	await h.command("on");
+	const h = await enabledHarness();
 	for (let i = 0; i < 3; i++) h.end(failure(CALL));
 	assert.equal(h.end(failure(CALL)), undefined);
 	h.hooks.get("input")({ source: "extension" }, h.ctx);
@@ -619,9 +710,7 @@ test("a new user request resets the budget; extension-sent continuations do not"
 });
 
 test("user cancellation and an in-flight compaction are ignored", async () => {
-	const h = harness({ tokens: 250_000, compact: () => {} });
-	h.hooks.get("session_start")({}, h.ctx);
-	await h.command("on");
+	const h = await enabledHarness({ tokens: 250_000, compact: () => {} });
 	assert.equal(h.end(failure(CALL), { signal: AbortSignal.abort() }), undefined);
 	h.end(failure(CONTEXT));
 	assert.equal(h.end(failure(CALL)), undefined, "compaction in flight");
