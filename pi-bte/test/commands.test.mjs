@@ -49,7 +49,7 @@ describe("/bte", () => {
 		assert.deepEqual(await run("STATUS"), status);
 		assert.equal((await run("boards")).text, "* b1: Work  0/1\n  独立  0/1");
 		assert.match((await run("doc")).text, /# Work\n\nNotes/);
-		assert.equal((await run("list --all")).text, "○ t1@standalone: Solo\n○ t2@b1: Build");
+		assert.equal((await run("list --all")).text, "○ t1@standalone Solo\n○ t2@b1 Build");
 		assert.doesNotMatch((await run("list --board b1")).text, /Solo/);
 		assert.doesNotMatch((await run("list --standalone")).text, /Build/);
 		assert.equal(store.getState().activeBoardId, "b1");
@@ -67,8 +67,8 @@ describe("/bte", () => {
 		assert.equal(overview, "  b1: Work  1/1\n  b2: Next release  空\n* 独立  0/1 ●1");
 		const status = (await run("")).text;
 		assert.ok(status.startsWith(overview));
-		assert.match(status, /● t1: Solo/);
-		assert.doesNotMatch(status, /t2: Build/);
+		assert.match(status, /● t1 Solo/);
+		assert.doesNotMatch(status, /t2 Build/);
 	});
 
 	it("creates and switches boards, with dynamic completion and shared help", async () => {

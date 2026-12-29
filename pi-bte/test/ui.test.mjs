@@ -81,7 +81,7 @@ describe("task status", () => {
 			"muted:b1 Work", "success:● dim:t1 success:~t1~", "accent:● dim:t2 accent:t2",
 			"muted:○ dim:t3 muted:t3", "dim:○ dim:t4 dim:~t4~",
 		]);
-		assert.match(formatStatusText(state), /● t1: t1 \(完成\)\n● t2: t2\n○ t3: t3\n○ t4: t4 \(取消\)/);
+		assert.match(formatStatusText(state), /● t1 \(完成\) t1\n● t2 t2\n○ t3 t3\n○ t4 \(取消\) t4/);
 		state.activeBoardId = undefined;
 		assert.deepEqual(render(state), { status: "dim:独立 空 +4", lines: undefined });
 	});
@@ -90,7 +90,7 @@ describe("task status", () => {
 		const state = stateWith([], [task("t1", "completed"), task("t2", "in_progress"),
 			task("t3", "pending"), task("t4", "cancelled")]);
 		const plain = { fg: (_, text) => text, strikethrough: (text) => text };
-		assert.deepEqual(render(state, true, plain).lines, ["● t1 t1 (完成)", "● t2 t2", "○ t3 t3", "○ t4 t4 (取消)"]);
+		assert.deepEqual(render(state, true, plain).lines, ["● t1 (完成) t1", "● t2 t2", "○ t3 t3", "○ t4 (取消) t4"]);
 		const key = Symbol.for("@agegr/pi-web/session-liveness/v1");
 		const previous = Object.getOwnPropertyDescriptor(globalThis, key);
 		t.after(() => {
@@ -100,9 +100,19 @@ describe("task status", () => {
 		globalThis[key] = { version: 1 };
 		const { lines } = render(state);
 		assert.deepEqual(lines, [
-			"success:● dim:t1 success:t1 (完成)", "accent:● dim:t2 accent:t2",
-			"muted:○ dim:t3 muted:t3", "dim:○ dim:t4 dim:t4 (取消)",
+			"success:● dim:t1 success:(完成) t1", "accent:● dim:t2 accent:t2",
+			"muted:○ dim:t3 muted:t3", "dim:○ dim:t4 dim:(取消) t4",
 		]);
+	});
+
+	it("keeps the closed status visible when long task titles are clipped", () => {
+		const subject = "分析源码".repeat(30);
+		const state = stateWith([], [
+			{ ...task("t1", "completed"), subject }, { ...task("t2", "cancelled"), subject }, task("t3", "pending"),
+		]);
+		const { lines } = render(state, true, { fg: (_, text) => text });
+		assert.ok(lines[0].startsWith("● t1 (完成) 分析源码"));
+		assert.ok(lines[1].startsWith("○ t2 (取消) 分析源码"));
 	});
 
 	it("collapses finished tasks, preserves details and reopens when work resumes", () => {
@@ -115,7 +125,7 @@ describe("task status", () => {
 		assert.match(render(state).lines[1], /accent:Running tests/);
 		current.status = "completed";
 		assert.deepEqual(render(state), { status: "success:2/2", lines: undefined });
-		assert.match(formatStatusText(state), /● t2:/);
+		assert.match(formatStatusText(state), /● t2 \(完成\) t2/);
 		current.status = "cancelled";
 		assert.deepEqual(render(state), { status: "dim:1/2 取消1", lines: undefined });
 		state.tasks[0].status = "cancelled";

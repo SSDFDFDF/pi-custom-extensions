@@ -225,8 +225,8 @@ describe("task operations", () => {
 			const view = tools.get("list_tasks").renderResult(result, {}, { fg: (_, t) => t }, {});
 			return view.render?.(120).map((line) => line.trimEnd()).join("\n") ?? String(view);
 		};
-		assert.equal(render(filtered), "● t2: B (完成)");
-		assert.equal(render(all), "○ t1@standalone: A\n● t2@standalone: B (完成)");
+		assert.equal(render(filtered), "● t2 (完成) B");
+		assert.equal(render(all), "○ t1@standalone A\n● t2@standalone (完成) B");
 		assert.equal(filtered.content[0].text, "[x] t2: B");
 		assert.equal(all.content[0].text, "[ ] t1@standalone: A\n[x] t2@standalone: B");
 	});

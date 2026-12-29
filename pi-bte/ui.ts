@@ -31,14 +31,18 @@ const styles = {
 /** Pi Web 0.22 reports TUI mode but drops ANSI strikethrough in widgets and notices. */
 const piWeb = Symbol.for("@agegr/pi-web/session-liveness/v1");
 
-function paintTask(status: TaskStatus, text: string, theme?: Theme, id = ""): string {
+function paintTask(status: TaskStatus, id: string, theme?: Theme, title?: string): string {
 	const { mark, color, label } = styles[status];
+	// Update receipts have only an ID; task rows keep it before the status and title.
+	let text = title ?? id;
 	if (status === "completed" || status === "cancelled") {
 		const struck = piWeb in globalThis ? text : theme?.strikethrough?.(text) ?? text;
-		text = struck === text ? `${text} (${label})` : struck;
+		if (struck !== text) text = struck;
+		else text = title === undefined ? `${id} (${label})` : `(${label}) ${title}`;
 	}
-	if (!theme) return `${mark} ${id}${text}`;
-	return `${theme.fg(color, mark)} ${id}${theme.fg(color, text)}`;
+	const idBit = title === undefined ? "" : `${theme ? theme.fg("dim", id) : id} `;
+	if (!theme) return `${mark} ${idBit}${text}`;
+	return `${theme.fg(color, mark)} ${idBit}${theme.fg(color, text)}`;
 }
 
 export function formatUiTaskList(
@@ -46,8 +50,12 @@ export function formatUiTaskList(
 	options?: { includeBoard?: boolean; includeActiveForm?: boolean; theme?: Theme },
 ): string {
 	if (!tasks.length) return "无任务";
-	const { theme, ...fields } = options ?? {};
-	return tasks.map((task) => paintTask(task.status, formatTaskBody(task, { ...fields, includeDeps: true }), theme)).join("\n");
+	const { theme, includeBoard, includeActiveForm } = options ?? {};
+	return tasks.map((task) => {
+		const id = includeBoard ? `${task.id}@${task.boardId ?? "standalone"}` : task.id;
+		const title = formatTaskBody(task, { includeId: false, includeDeps: true, includeActiveForm });
+		return paintTask(task.status, id, theme, title);
+	}).join("\n");
 }
 
 export interface WidgetTaskSelection {
@@ -185,8 +193,7 @@ export function refreshUi(
 	const idWidth = Math.max(0, ...selection.shown.map((t) => t.id.length));
 	for (const t of selection.shown) {
 		const label = t.status === "in_progress" && t.activeForm ? t.activeForm : t.subject;
-		const id = theme.fg("dim", t.id.padEnd(idWidth)) + " ";
-		lines.push(paintTask(t.status, label.replace(/[\r\n]+/g, " "), theme, id));
+		lines.push(paintTask(t.status, t.id.padEnd(idWidth), theme, label.replace(/[\r\n]+/g, " ")));
 	}
 	if (selection.hidden.length > 0) {
 		lines.push(theme.fg("dim", formatWidgetMoreLine(selection)));
