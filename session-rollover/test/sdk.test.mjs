@@ -5,7 +5,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { createJiti } from "jiti";
 import { assistant, bounded, deferred, model, offlineSdk } from "../../stream-tail-guard/test/_runtime.mjs";
-import { CALL, CONTEXT, CREDENTIAL, EN_CALL, EN_CONTEXT, PROVIDER, ROUND } from "./_errors.mjs";
+import { CALL, CONTEXT, CREDENTIAL, EN_CALL, EN_CONTEXT, EN_ROUND_TURNS, PROVIDER, ROUND } from "./_errors.mjs";
 
 const { canAbortRequest } = await createJiti(import.meta.url).import("../../shared/request-control.ts");
 const root = fileURLToPath(new URL("../../", import.meta.url));
@@ -392,6 +392,28 @@ test("offline Pi SDK: rotate → compact when reached → continue", async (t) =
 			assert.equal(p.retries().length, 1);
 			assert.match(p.answers().at(-2).errorMessage, /kun-retry-nl/);
 		}
+	});
+
+	await t.test("repeated 100 turns after a summary stops once; silent mode preserves the reason in status", async (st) => {
+		config(guard, { globalEnabled: true, notify: false });
+		st.after(() => config(guard, {}));
+		const p = await open(st, sdk, ["kun-retry", guard, "client-mimic"]);
+		await p.prompt("baseline");
+		p.fail(EN_ROUND_TURNS, EN_ROUND_TURNS);
+		await p.prompt("round cap");
+		await until(() => p.session.isIdle && p.answers().length >= 3, "round cap follow-up");
+		assert.equal(p.turns().length, 3, "baseline, error, one follow-up");
+		assert.equal(p.compactions().length, 1);
+		assert.equal(p.retries().length, 0);
+		assert.equal(p.answers().at(-1).errorMessage, EN_ROUND_TURNS);
+		assert.equal(p.noticesFor("session-rollover:").length, 0);
+		await p.prompt("/rollover status");
+		assert.match(p.notices.at(-1).text, /已接续 1\/3.*连续被拒 1 次/);
+		assert.match(p.notices.at(-1).text, /停止原因.*再次触发 100 轮上限/);
+		await p.prompt("fresh request");
+		assert.equal(p.answers().at(-1).stopReason, "stop");
+		await p.prompt("/rollover status");
+		assert.doesNotMatch(p.notices.at(-1).text, /停止原因/);
 	});
 
 	await t.test("budget: three rotations per user request, then stop without handing over to nl", async (st) => {

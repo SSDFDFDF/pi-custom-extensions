@@ -19,11 +19,13 @@ import { rotateRemoteIdentity } from "./service.ts";
 const COMMAND = "rollover";
 // Pi refuses to summarize when no older history is left. That is not a failure to recover from.
 const NOTHING_TO_COMPACT = /^(?:Nothing to compact|Already compacted)/;
-const LIMIT_LABEL: Record<Exclude<SessionLimitKind, "credential-block" | "session-stopped">, string> = {
+const LIMIT_LABEL: Record<SessionLimitKind, string> = {
 	"call-limit": "100 次调用上限",
 	"context-limit": "250K 上下文上限",
 	"round-limit": "100 轮上限",
 	"manual-limit": "会话上限",
+	"credential-block": "密钥/凭据拦截",
+	"session-stopped": "网关停止会话",
 };
 const COMPLETIONS = [
 	["on", "本次开启"],
@@ -36,6 +38,7 @@ const COMPLETIONS = [
 const USAGE = `/${COMMAND} [global] on|off|status`;
 
 type AssistantMessage = Extract<MessageEndEvent["message"], { role: "assistant" }>;
+type CompactionLimit = Exclude<SessionLimitKind, "credential-block" | "session-stopped">;
 type SessionMode = "off" | "session" | "global";
 const MODE_LABEL: Record<SessionMode, string> = {
 	off: "已关闭",
@@ -47,8 +50,12 @@ interface SessionState {
 	mode: SessionMode;
 	/** 当前远端标识下成功的对话调用数；轮换后清零。 */
 	calls: number;
-	/** 接续次数；用户发新消息时清零。 */
+	/** 本次用户请求累计消耗的接续预算，和连续被拒次数分开。 */
 	continuations: number;
+	/** 已请求原生重试，或已因指定上限发出压缩后的接续语。 */
+	pendingRecovery?: "retry" | CompactionLimit;
+	consecutiveRejections: number;
+	stopReason?: string;
 	/** 压缩进行中；期间不再响应新的上限错误。 */
 	compacting: boolean;
 	/** 本轮的出站上下文脱敏；新的非扩展输入会清除该标志。 */
@@ -81,7 +88,14 @@ function nativeRetryStatus(pi: ExtensionAPI): "enabled" | "disabled" | "unreadab
 	return "enabled";
 }
 
-function retryResult(message: AssistantMessage) {
+function clearRecoveryOutcome(state: SessionState): void {
+	state.pendingRecovery = undefined;
+	state.consecutiveRejections = 0;
+	state.stopReason = undefined;
+}
+
+function retryResult(message: AssistantMessage, state: SessionState) {
+	state.pendingRecovery = "retry";
 	const next = { ...message, errorMessage: withRetryHint(message.errorMessage ?? "") };
 	// Pi copies the replacement into the original object; kun-retry may see either one.
 	markSessionLimit(message, next);
@@ -120,7 +134,7 @@ export default function sessionRollover(pi: ExtensionAPI): void {
 		} else {
 			// Crossing the off boundary invalidates callbacks holding the old state.
 			state = {
-				mode, calls: 0, continuations: 0, compacting: false,
+				mode, calls: 0, continuations: 0, consecutiveRejections: 0, compacting: false,
 				redactContext: previous?.redactContext ?? false,
 				footer: previous?.footer,
 			};
@@ -149,11 +163,16 @@ export default function sessionRollover(pi: ExtensionAPI): void {
 		}
 	}
 
+	function reportStop(ctx: ExtensionContext, reason: string, level: "warning" | "error" = "warning"): void {
+		const state = states.get(ctx.sessionManager);
+		if (state) state.stopReason = reason;
+		notify(ctx, `${reason}，已停止自动接续。`, level);
+	}
+
 	// Returning the unmodified error alone still permits Pi to retry a 429/5xx.
-	// Abort the current run only, before auto-retry, without editing the transcript.
 	function stop(ctx: ExtensionContext, reason: string, level: "warning" | "error" = "warning"): void {
 		ctx.abort();
-		notify(ctx, `${reason}，已停止自动接续。`, level);
+		reportStop(ctx, reason, level);
 	}
 
 	function handleCredentialBlock(ctx: ExtensionContext, state: SessionState, message: AssistantMessage) {
@@ -167,23 +186,24 @@ export default function sessionRollover(pi: ExtensionAPI): void {
 		}
 		state.continuations += 1;
 		updateFooter(ctx, state);
-		const result = retryResult(message);
+		const result = retryResult(message, state);
 		notify(ctx, `触发密钥/凭据拦截，不更换会话标识，将在本次原生重试中对上下文脱敏（第 ${state.continuations}/${config.maxContinuations} 次）；请同步修改源文件或测试中的类密钥字面量。`);
 		return result;
 	}
 
-	function compactAndContinue(ctx: ExtensionContext, state: SessionState): void {
+	function compactAndContinue(ctx: ExtensionContext, state: SessionState, limit: CompactionLimit): void {
 		const manager = ctx.sessionManager;
 		function finish(error?: Error): void {
 			if (states.get(manager) !== state || !state.compacting) return;
 			state.compacting = false;
-			// Another process may have disabled rollover or changed the prompt while waiting.
-			if (refresh(ctx) !== state) return;
+			// A new user input resets the budget while compaction holds the guard.
+			// Refresh the footer/config, but never send a stale follow-up into that request.
+			if (refresh(ctx) !== state || state.continuations === 0) return;
 			if (error && !NOTHING_TO_COMPACT.test(error.message)) {
-				notify(ctx, `压缩未完成（${error.message}），已停止自动接续。`, "warning");
-				return;
+				return reportStop(ctx, `压缩未完成（${error.message}）`);
 			}
-			notify(ctx, error ? "没有可压缩的历史，已直接接续中断的任务。" : "压缩完成，接续中断的任务。");
+			state.pendingRecovery = limit;
+			notify(ctx, error ? "没有可压缩的历史，将直接发送接续消息。" : "压缩完成，将发送接续消息。");
 			pi.sendUserMessage(config.continuePrompt, { deliverAs: "followUp", expandPromptTemplates: false });
 		}
 
@@ -214,6 +234,7 @@ export default function sessionRollover(pi: ExtensionAPI): void {
 		const state = states.get(ctx.sessionManager);
 		if (!state) return;
 		state.redactContext = false;
+		clearRecoveryOutcome(state);
 		if (!state.continuations) return;
 		state.continuations = 0;
 		updateFooter(ctx, state);
@@ -243,12 +264,26 @@ export default function sessionRollover(pi: ExtensionAPI): void {
 		if (!state || state.mode === "off" || state.compacting) return undefined;
 		const message = event.message;
 		if (message.role !== "assistant" || ctx.signal?.aborted) return undefined;
+		// A 2xx header, summary or empty stream is not evidence that the task resumed.
+		if (message.stopReason === "stop" || message.stopReason === "toolUse") {
+			if (message.content?.some(block => block.type === "toolCall" || (block.type === "text" && block.text.trim()))) {
+				clearRecoveryOutcome(state);
+			}
+			return undefined;
+		}
 		const limit = matchSessionLimit(message);
 		if (!limit) return undefined;
+		const pending = state.pendingRecovery;
+		if (pending) {
+			state.pendingRecovery = undefined;
+			state.consecutiveRejections += 1;
+		}
+		// An immediate repeat after a follow-up would summarize the same task again.
+		if (pending === limit) {
+			return stop(ctx, `接续后未收到有效回复，再次触发 ${LIMIT_LABEL[limit]}，请按网关提示新开会话`);
+		}
 		if (state.continuations >= config.maxContinuations) {
-			return stop(ctx, limit === "credential-block"
-				? `已连续 ${state.continuations} 次脱敏后仍被密钥/凭据规则拦截`
-				: `已连续 ${state.continuations} 次更换远端会话仍收到上限错误`);
+			return stop(ctx, `本次请求的接续预算已用尽（${state.continuations}/${config.maxContinuations}），当前错误：${LIMIT_LABEL[limit]}`);
 		}
 
 		if (limit === "credential-block") return handleCredentialBlock(ctx, state, message);
@@ -269,7 +304,7 @@ export default function sessionRollover(pi: ExtensionAPI): void {
 			state.calls = 0;
 			updateFooter(ctx, state);
 			notify(ctx, `远端会话已被网关停止，已更换新的远端会话标识并开启出站上下文脱敏，请求 Pi 原生重试（第 ${state.continuations}/${config.maxContinuations} 次）。`);
-			return retryResult(message);
+			return retryResult(message, state);
 		}
 
 		const callsBeforeRotation = state.calls;
@@ -293,10 +328,10 @@ export default function sessionRollover(pi: ExtensionAPI): void {
 
 		if (shouldCompact) {
 			notify(ctx, `远端会话已更换（${detail}），先压缩上下文再继续。`);
-			return compactAndContinue(ctx, state);
+			return compactAndContinue(ctx, state, limit);
 		}
 
-		const result = retryResult(message);
+		const result = retryResult(message, state);
 		notify(ctx, `远端会话已更换（${detail}），已请求 Pi 原生重试，是否执行取决于剩余重试预算。`);
 		return result;
 	});
@@ -341,8 +376,10 @@ export default function sessionRollover(pi: ExtensionAPI): void {
 			ctx.ui.notify(
 				[
 					`session-rollover: ${status}`,
-					`本轮已接续 ${state.continuations}/${config.maxContinuations} 次；当前标识成功调用 ${state.calls}/${config.callLimit} 次`,
+					`本轮已接续 ${state.continuations}/${config.maxContinuations} 次；接续后连续被拒 ${state.consecutiveRejections} 次`,
+					`当前标识成功调用 ${state.calls}/${config.callLimit} 次`,
 					`当前上下文 ${tokens ?? "未知"} tokens，压缩阈值 ${config.compactAtTokens}`,
+					...(state.stopReason ? [`停止原因：${state.stopReason}`] : []),
 				].join("\n"),
 				"info",
 			);

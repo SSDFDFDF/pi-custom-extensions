@@ -753,6 +753,62 @@ test("a new user request resets the budget; extension-sent continuations do not"
 	assert.ok(h.end(failure(CALL)).message);
 });
 
+test("new input during compaction discards the prior follow-up and its outcome", async () => {
+	let pending;
+	const h = await enabledHarness({ compact: options => { pending = options; } });
+	for (const finish of [() => pending.onComplete({ summary: "old" }), () => pending.onError(new Error("stale"))]) {
+		h.end(failure(EN_ROUND_TURNS));
+		assert.match(h.statuses.at(-1).text, /压缩中/);
+		h.hooks.get("input")({ source: "interactive" }, h.ctx);
+		finish();
+		assert.equal(h.sent.length, 0);
+		assert.equal(h.statuses.at(-1).text, "↻S 0/3 0/100");
+		await h.command("status");
+		assert.doesNotMatch(h.notices.at(-1).text, /停止原因/);
+	}
+});
+
+test("an unanswered round-limit follow-up cannot trigger a second compaction", async (t) => {
+	const rotate = t.mock.fn(() => ({ rotated: true }));
+	const h = await enabledHarness({ rotate, compact: options => options.onError(new Error("Nothing to compact")) });
+	h.end(failure(EN_ROUND_TURNS));
+	h.hooks.get("input")({ source: "extension" }, h.ctx);
+	h.hooks.get("after_provider_response")({ status: 200 }, h.ctx);
+	h.end({ role: "assistant", stopReason: "stop", content: [{ type: "text", text: " " }] });
+	h.end({ role: "assistant", stopReason: "stop", content: [{ type: "thinking", thinking: "..." }] });
+	h.end({ role: "assistant", stopReason: "aborted", content: [{ type: "text", text: "partial" }] });
+	h.end(failure("network error"));
+	h.end(failure(ROUND));
+	assert.equal(rotate.mock.callCount(), 1);
+	assert.equal(h.sent.length, 1);
+	assert.equal(h.aborted.length, 1);
+	assert.match(h.notices.at(-1).text, /再次触发 100 轮上限.*停止自动接续/);
+	await h.command("status");
+	assert.match(h.notices.at(-1).text, /已接续 1\/3.*连续被拒 1 次/);
+	h.hooks.get("input")({ source: "interactive" }, h.ctx);
+	await h.command("status");
+	assert.match(h.notices.at(-1).text, /已接续 0\/3.*连续被拒 0 次/);
+	assert.doesNotMatch(h.notices.at(-1).text, /停止原因/);
+});
+
+test("usable assistant progress clears rejections but not the per-request cap", async () => {
+	const h = await enabledHarness({ compact: options => options.onComplete({ summary: "ok" }) });
+	h.end(failure(CREDENTIAL));
+	h.end(failure(EN_ROUND_TURNS));
+	await h.command("status");
+	assert.match(h.notices.at(-1).text, /已接续 2\/3.*连续被拒 1 次/);
+	h.end({ role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: "t1", name: "read", arguments: {} }] });
+	h.end(failure(EN_ROUND_TURNS));
+	assert.equal(h.sent.length, 2, "a tool call is real progress even within one user request");
+	h.end({ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "done" }] });
+	h.end(failure(EN_ROUND_TURNS));
+	assert.equal(h.aborted.length, 1);
+	assert.match(h.notices.at(-1).text, /预算已用尽.*3\/3.*100 轮上限/);
+	assert.doesNotMatch(h.notices.at(-1).text, /已连续|再次触发/);
+	await h.command("status");
+	assert.match(h.notices.at(-1).text, /已接续 3\/3.*连续被拒 0 次/);
+});
+
 test("user cancellation and an in-flight compaction are ignored", async () => {
 	const h = await enabledHarness({ tokens: 250_000, compact: () => {} });
 	assert.equal(h.end(failure(CALL), { signal: AbortSignal.abort() }), undefined);
