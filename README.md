@@ -25,6 +25,12 @@ explicitly.
 | `compact-turns/` | dir | `/compact-turns` triggers compaction every N completed exchanges in the current session or globally, with independent counters. |
 | `session-prune/` | dir (**opt-in**) | Trim the current session context to the messages that still matter: the `session_prune` agent tool + `/prune` command on top of append-only `ContextEditEntry`s (targeted pruning instead of compaction, with undo and tool-call/result safety). **Not auto-discovered** — no `index.ts` and no `pi.extensions` manifest; load it per session with `pi -e ~/.pi/agent/extensions/session-prune/extension.ts`. |
 
+## Design proposals
+
+- [Local credential-redaction gateway](docs/credential-gateway-design.md): independent
+  local processing with Pi and other client adapters, research references, API
+  proposals, and security boundaries. **Design only; not implemented.**
+
 ## Layout
 
 Source files live directly in the directory named for the extension or channel
