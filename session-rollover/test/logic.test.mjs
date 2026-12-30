@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { beforeEach, test } from "node:test";
 import { createJiti } from "jiti";
-import { CALL, CONTEXT, CREDENTIAL, CREDENTIAL_MESSAGE, CREDENTIAL_ZH, EN_CALL, EN_CALL_MESSAGE, EN_CONTEXT, EN_CONTEXT_MESSAGE, EN_ROUND_TURNS, EN_ROUND_TURNS_MESSAGE, PROVIDER, ROUND, SESSION_STOPPED } from "./_errors.mjs";
+import { AUTH_HEADER, AUTH_HEADER_MESSAGE, CALL, CONTEXT, CREDENTIAL, CREDENTIAL_MESSAGE, CREDENTIAL_ZH, EN_CALL, EN_CALL_MESSAGE, EN_CONTEXT, EN_CONTEXT_MESSAGE, EN_ROUND_TURNS, EN_ROUND_TURNS_MESSAGE, PROVIDER, ROUND, SESSION_STOPPED } from "./_errors.mjs";
 
 const registry = Symbol.for("pi.client-mimic.rewrite-service-registry");
 let configPath;
@@ -272,7 +272,190 @@ test("recognize credential blocks in new English and legacy Chinese wording", ()
 	]) assert.equal(shared.matchSessionLimit(gatewayError(message)), undefined, message);
 });
 
-test("redactCredentials masks key-like literals without touching code structure", () => {
+test("auth header compliance blocks are distinct from credential blocks and ordinary auth errors", () => {
+	for (const error of [AUTH_HEADER, `Error: ${AUTH_HEADER}`, `${AUTH_HEADER}\n[kun-retry-nl] provider returned error`]) {
+		assert.equal(shared.matchSessionLimit(failure(error)), "auth-header-block");
+	}
+	const nested = JSON.stringify({ error: { type: "invalid_request_error", message: AUTH_HEADER_MESSAGE } });
+	assert.equal(shared.matchSessionLimit(failure(`other API error (429): ${nested}`)), "auth-header-block");
+	for (const message of [
+		"This request contains authorization header code. Such code cannot be transmitted. Remove the snippet.",
+		"本请求包含认证请求头代码，出于隐私要求不能转发，请排除相关文件或片段。",
+	]) assert.equal(shared.matchSessionLimit(gatewayError(message)), "auth-header-block", message);
+	for (const message of [
+		"Invalid Authorization header", "Missing authentication header code", "Bearer token expired",
+		"Authorization header code is invalid. Remove the invalid syntax.",
+		"This request includes authentication header code. Exclude the file or snippet.",
+		"The service cannot be forwarded. Remove the file or snippet.",
+		"This request does not contain authentication header code. Such code cannot be forwarded. Exclude the snippet.",
+		"本请求不包含认证请求头代码，此类代码不能转发，请排除片段。",
+	]) assert.equal(shared.matchSessionLimit(gatewayError(message)), undefined, message);
+	assert.equal(shared.matchSessionLimit(failure(AUTH_HEADER_MESSAGE)), undefined, "JSON envelope required");
+});
+
+test("auth header block excludes complete code before one native retry, without rotation or compaction", async (t) => {
+	const rotate = t.mock.fn(() => ({ rotated: true }));
+	const compact = t.mock.fn();
+	const h = await enabledHarness({ rotate, compact });
+	const source = "Authorization: Bearer ...\npassword: 123456\nconst ok = 1;";
+	const messages = [{ role: "user", content: source }];
+	assert.equal(h.hooks.get("context")({ messages }, h.ctx), undefined, "not a proactive scan");
+	const message = failure(AUTH_HEADER);
+	const result = h.end(message);
+	assert.ok(result?.message.errorMessage.includes(shared.RETRYABLE_HINT));
+	assert.ok(result.message.errorMessage.startsWith(AUTH_HEADER));
+	assert.equal(message.errorMessage, AUTH_HEADER, "original kept");
+	assert.equal(shared.isSessionLimitMarked(message), true);
+	assert.equal(shared.isSessionLimitMarked(result.message), true);
+	assert.equal(shared.isAuthHeaderRecovery(h.ctx.sessionManager), true);
+	const cleaned = h.hooks.get("context")({ messages }, h.ctx);
+	assert.equal(cleaned.messages[0].content, `${shared.REDACTED_MARKER}\n${shared.REDACTED_MARKER}\nconst ok = 1;`);
+	assert.equal(messages[0].content, source);
+	assert.equal(rotate.mock.callCount(), 0);
+	assert.equal(compact.mock.callCount(), 0);
+	assert.equal(h.sent.length, 0);
+	assert.equal(h.aborted.length, 0);
+	await h.command("status");
+	assert.match(h.notices.at(-1).text, /已接续 1\/3.*连续被拒 0 次/);
+
+	assert.equal(h.end(failure(AUTH_HEADER)), undefined, "no second retry on the same block");
+	assert.equal(h.aborted.length, 1);
+	await h.command("status");
+	assert.match(h.notices.at(-1).text, /已接续 1\/3.*连续被拒 1 次/);
+	assert.match(h.notices.at(-1).text, /停止原因.*排除认证头代码后仍被网关拒绝/);
+	assert.equal(rotate.mock.callCount(), 0);
+	assert.equal(compact.mock.callCount(), 0);
+
+	h.hooks.get("input")({ source: "interactive" }, h.ctx);
+	assert.equal(shared.isAuthHeaderRecovery(h.ctx.sessionManager), false);
+	assert.equal(h.hooks.get("context")({ messages }, h.ctx), undefined, "fresh input resets cleanup");
+	assert.ok(h.end(failure(AUTH_HEADER))?.message, "fresh input gets a fresh attempt");
+});
+
+test("auth header recovery coordination clears on success, off and shutdown", async () => {
+	for (const action of ["success", "off", "shutdown"]) {
+		const h = await enabledHarness();
+		h.hooks.get("context")({ messages: [{ role: "user", content: "Authorization: Bearer ..." }] }, h.ctx);
+		assert.ok(h.end(failure(AUTH_HEADER))?.message);
+		assert.equal(shared.isAuthHeaderRecovery(h.ctx.sessionManager), true);
+		if (action === "success") h.end({ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "resumed" }] });
+		if (action === "off") await h.command("off");
+		if (action === "shutdown") h.hooks.get("session_shutdown")({}, h.ctx);
+		assert.equal(shared.isAuthHeaderRecovery(h.ctx.sessionManager), false, action);
+	}
+});
+
+test("auth header cleanup failure stops even if the rejection type changes", async (t) => {
+	for (const error of [AUTH_HEADER, CREDENTIAL, SESSION_STOPPED, CALL, CONTEXT, "HTTP 503: service unavailable"]) {
+		const rotate = t.mock.fn(() => ({ rotated: true }));
+		const compact = t.mock.fn();
+		const h = await enabledHarness({ rotate, compact });
+		h.hooks.get("context")({ messages: [{ role: "user", content: "Authorization: Bearer ..." }] }, h.ctx);
+		assert.ok(h.end(failure(AUTH_HEADER))?.message);
+		const rejected = failure(error);
+		assert.equal(h.end(rejected), undefined, error);
+		assert.equal(rejected.errorMessage, error);
+		assert.equal(h.aborted.length, 1);
+		assert.equal(rotate.mock.callCount(), 0);
+		assert.equal(compact.mock.callCount(), 0);
+		assert.equal(h.sent.length, 0);
+		await h.command("status");
+		assert.match(h.notices.at(-1).text, /已接续 1\/3.*连续被拒 1 次/);
+		assert.match(h.notices.at(-1).text, /排除认证头代码后仍被网关拒绝/);
+	}
+});
+
+test("auth header block stops without budget use when off or no matching source is visible", async (t) => {
+	for (const [enabled, content, reason] of [
+		[false, "Authorization: Bearer ...", /自动接续未开启/],
+		[true, "read this", /未在出站上下文中找到/],
+		[true, "password: 123456", /未在出站上下文中找到/],
+	]) {
+		const rotate = t.mock.fn(() => ({ rotated: true }));
+		const compact = t.mock.fn();
+		const h = harness({ rotate, compact });
+		h.hooks.get("session_start")({}, h.ctx);
+		if (enabled) await h.command("on");
+		h.hooks.get("context")({ messages: [{ role: "user", content }] }, h.ctx);
+		const message = failure(AUTH_HEADER);
+		assert.equal(h.end(message), undefined);
+		assert.equal(message.errorMessage, AUTH_HEADER);
+		assert.equal(h.aborted.length, 1);
+		assert.equal(rotate.mock.callCount(), 0);
+		assert.equal(compact.mock.callCount(), 0);
+		assert.equal(h.sent.length, 0);
+		assert.match(h.notices.at(-1).text, reason);
+		await h.command("status");
+		assert.match(h.notices.at(-1).text, /已接续 0\/3.*连续被拒 0 次/);
+		assert.match(h.notices.at(-1).text, reason);
+	}
+});
+
+test("auth header cleanup respects native retry settings, budget and user cancellation", async () => {
+	for (const getSettings of [
+		() => ({ retry: { enabled: false } }),
+		() => ({ retry: { maxRetries: 0 } }),
+		() => { throw new Error("unavailable"); },
+	]) {
+		const h = await enabledHarness({ getSettings });
+		h.hooks.get("context")({ messages: [{ role: "user", content: "Authorization: Bearer ..." }] }, h.ctx);
+		assert.equal(h.end(failure(AUTH_HEADER)), undefined);
+		assert.equal(h.aborted.length, 1);
+		await h.command("status");
+		assert.match(h.notices.at(-1).text, /已接续 0\/3/);
+	}
+	const h = await enabledHarness();
+	h.hooks.get("context")({ messages: [{ role: "user", content: "Authorization: Bearer ..." }] }, h.ctx);
+	assert.equal(h.end(failure(AUTH_HEADER), { signal: AbortSignal.abort() }), undefined);
+	assert.equal(h.aborted.length, 0);
+	for (let i = 0; i < 3; i++) assert.ok(h.end(failure(CREDENTIAL))?.message);
+	assert.equal(h.end(failure(AUTH_HEADER)), undefined);
+	assert.match(h.notices.at(-1).text, /预算已用尽/);
+});
+
+test("auth header exclusion removes complete example and reference entries, not just values", () => {
+	for (const input of [
+		"Authorization: Bearer ...", '"Authorization": "Bearer ${token}"',
+		'"Authorization": "Bearer " + token', "Authorization: [REDACTED]",
+		"Proxy-Authorization: Basic ***", 'headers.set("Authorization", "Bearer abc123")',
+		'Authorization: process.env.TOKEN', 'headers["Authorization"] = "Bearer " + token',
+	]) {
+		const messages = [{ role: "user", content: input }];
+		const cleaned = shared.excludeAuthHeaderContext(messages);
+		assert.equal(cleaned.exclusions, 1, input);
+		assert.ok(cleaned.messages[0].content.includes(shared.REDACTED_MARKER), input);
+		assert.doesNotMatch(cleaned.messages[0].content, /authorization|Bearer|process\.env|\[REDACTED\]/iu, input);
+		assert.equal(messages[0].content, input);
+		assert.equal(shared.excludeAuthHeaderContext(cleaned.messages).messages, cleaned.messages, "idempotent");
+	}
+	for (const input of [
+		'Authorization: "Bearer " + makeToken(user, secretPart), Accept: "json"',
+		'request.set("Authorization", "Bearer " + token).set("Accept", "json")',
+		'Authorization:\n  "Bearer " + token',
+		'Authorization: "Bearer " +\n  token',
+		'Authorization: "Bearer " + makeToken(\n  user, secretPart)\nkeep',
+	]) {
+		const cleaned = shared.excludeAuthHeaderContext([{ role: "user", content: input }]);
+		assert.ok(cleaned.exclusions > 0, input);
+		assert.equal(cleaned.messages[0].content, shared.REDACTED_MARKER, "whole line/block excluded, no expression fragments");
+	}
+	const messages = [
+		{ role: "system", content: "Authorization: Bearer ..." },
+		{ role: "assistant", content: [{ type: "toolCall", id: "t1", name: "test", arguments: { headers: { Authorization: "Bearer ...", Accept: "json" } } }] },
+		{ role: "toolResult", toolCallId: "t1", content: [{ type: "text", text: "Authorization: Bearer ...\nkeep" }] },
+	];
+	const before = structuredClone(messages);
+	const cleaned = shared.excludeAuthHeaderContext(messages);
+	assert.equal(cleaned.exclusions, 2);
+	assert.equal(cleaned.messages[0], messages[0]);
+	assert.equal(cleaned.messages[1].content[0].id, "t1");
+	assert.deepEqual(cleaned.messages[1].content[0].arguments.headers, { Accept: "json" });
+	assert.equal(cleaned.messages[2].toolCallId, "t1");
+	assert.equal(cleaned.messages[2].content[0].text, `${shared.REDACTED_MARKER}\nkeep`);
+	assert.deepEqual(messages, before);
+});
+
+test("redactCredentials masks complete literal snippets and preserves unrelated text", () => {
 	const fakeKey = "sk-" + "A1b2C3d4E5f6G7h8I9j0K1l2";
 	const source = [
 		`const apiKey = "${fakeKey}";`,
@@ -296,8 +479,50 @@ test("redactCredentials masks key-like literals without touching code structure"
 	assert.ok(text.includes("process.env.API_KEY_URL"), "variable references are kept");
 	assert.ok(text.includes("validatePasswordInput"), "identifier assignments are kept");
 	assert.ok(text.includes('"<REDACTED>"') && text.includes('"API_KEY"'), "placeholders are kept");
-	assert.ok(text.includes("const apiKey") && text.includes("token =") && text.includes("// Authorization:"), "structure kept");
+	assert.ok(text.includes(shared.REDACTED_MARKER), "requested Chinese marker used");
+	assert.ok(text.includes("const ") && text.includes("// "), "surrounding source text retained");
+	assert.ok(!text.includes("const apiKey") && !text.includes("// Authorization:"), "complete sensitive snippet removed");
 	assert.equal(shared.redactCredentials(text).redactions, 0, "idempotent");
+});
+
+test("simple redaction handles common literal assignments, key prefixes and preserves references", () => {
+	for (const input of [
+		"password: 123456", "PASSWORD=123456", 'password = "hunter2"', "passwd: 'short'",
+		'api_key = "abcdefgh"', 'clientSecret: "abc123"', 'accessToken: "abc123"',
+		'Authorization: Bearer abc123', '"Authorization": "Basic dXNlcjpwYXNz"',
+		"Proxy-Authorization: Token abc123", "secret: abc123", "private_key: 'short'",
+		"AIza" + "A".repeat(35), "glpat-" + "a".repeat(20), "npm_" + "a".repeat(36),
+		"hf_" + "a".repeat(30), "gsk_" + "a".repeat(20), "sk_live_" + "a".repeat(16),
+	]) {
+		assert.equal(shared.redactCredentials(input).text, shared.REDACTED_MARKER, input);
+		assert.equal(shared.redactCredentials(shared.redactCredentials(input).text).redactions, 0);
+	}
+	for (const input of [
+		"password: string", "password: string | null", "password: Optional[str]", "token?: string",
+		"password = validatePasswordInput", "password = process.env.PASSWORD1", "token = req.token1",
+		"token_count: 12", "max_tokens: 4096", "promptTokens: 100", "is_secret: true",
+		"password: ${DB_PASSWORD}", 'apiKey: "<REDACTED>"', 'apiKey: "YOUR_API_KEY"',
+		'password: "***"', 'password: "---"', "password: " + shared.REDACTED_MARKER,
+		"Basic auth and a Bearer token", 'headers.get("Authorization")',
+	]) assert.deepEqual(shared.redactCredentials(input), { text: input, redactions: 0 }, input);
+});
+
+test("structured outbound redaction keeps tool IDs, unrelated fields, and original records", () => {
+	const messages = [
+		{ role: "system", content: "password: 123456" },
+		{ role: "assistant", content: [{ type: "toolCall", id: "t1", name: "test", arguments: { password: 123456, user: "Ada", max_tokens: 20 } }] },
+		{ role: "toolResult", toolCallId: "t1", content: [{ type: "text", text: 'password: "hunter2"' }] },
+	];
+	const before = structuredClone(messages);
+	const redacted = shared.redactContextMessages(messages);
+	assert.equal(redacted[0], messages[0]);
+	assert.equal(redacted[1].content[0].id, "t1");
+	assert.deepEqual(redacted[1].content[0].arguments, { password: shared.REDACTED_MARKER, user: "Ada", max_tokens: 20 });
+	assert.equal(redacted[2].toolCallId, "t1");
+	assert.equal(redacted[2].content[0].text, shared.REDACTED_MARKER);
+	assert.deepEqual(messages, before, "no mutation of history or executable arguments");
+	assert.equal(shared.redactContextMessages(redacted), redacted, "idempotent copies");
+	assert.equal(shared.redactContextMessages([{ role: "assistant", content: [{ type: "toolCall", id: "t2", name: "test", arguments: { password: "string" } }] }])[0].content[0].arguments.password, "string", "type words are not secret values");
 });
 
 test("credential block retries without rotation and redacts the next outbound context", async (t) => {
@@ -324,7 +549,7 @@ test("credential block retries without rotation and redacts the next outbound co
 	];
 	const first = await h.hooks.get("context")({ type: "context", messages }, h.ctx);
 	assert.ok(first?.messages, "redacted messages returned");
-	assert.ok(JSON.stringify(first.messages).includes("[REDACTED]"));
+	assert.ok(JSON.stringify(first.messages).includes(shared.REDACTED_MARKER));
 	assert.ok(!JSON.stringify(first.messages).includes(key), "key removed from outbound context");
 	assert.ok(JSON.stringify(messages).includes(key), "in-memory input untouched");
 
@@ -675,7 +900,7 @@ test("disabled native retry keeps redaction only until the next user input", asy
 	assert.equal(h.aborted.length, 1);
 	assert.match(h.notices.at(-1).text, /脱敏仅在本轮有效/);
 	assert.equal(h.statuses.at(-1).text, "↻S 0/3 0/100");
-	assert.match(context().messages[0].content, /\[REDACTED\]/);
+	assert.ok(context().messages[0].content.includes(shared.REDACTED_MARKER));
 	h.hooks.get("input")({ source: "interactive" }, h.ctx);
 	assert.equal(context(), undefined);
 });

@@ -32,8 +32,8 @@ export interface SessionLimitToggle {
 
 const INVALID_REQUEST = "invalid_request_error";
 
-/** Recognized session-limit classes, plus gateway credential blocks and session stops. */
-export type SessionLimitKind = "call-limit" | "context-limit" | "round-limit" | "manual-limit" | "credential-block" | "session-stopped";
+/** Recognized session limits and content blocks; each has its own recovery policy. */
+export type SessionLimitKind = "call-limit" | "context-limit" | "round-limit" | "manual-limit" | "credential-block" | "session-stopped" | "auth-header-block";
 
 // Match the whole limit clause and the instruction, not numbers in arbitrary provider text.
 const TRAILING_NOTE = /[。.!！]?(?:（[^（）]*）|\([^()]*\))[。.!！]?$/u;
@@ -163,102 +163,154 @@ function readInvalidRequestMessage(body: unknown): string | undefined {
 	return undefined;
 }
 
-// Credential redaction rules applied to outbound model context after a gateway block.
-// Only the secret value itself is replaced with [REDACTED]; surrounding syntax,
-// tool names and identifiers stay intact so the model can locate and fix the file.
-const ASSIGNMENT_RE = /\b(?:api[_-]?key|secret(?:[_-]?key)?|access[_-]?token|auth[_-]?token|password|passwd|private[_-]?key)\b\s*[:=]\s*(?:"([^"\n]{6,})"|'([^'\n]{6,})'|((?=.*\d)[A-Za-z0-9_+/.=-]{16,}))/giu;
-const BEARER_RE = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{12,}/giu;
-const LITERAL_RULES = [
-	// PEM private keys (including multi-line bodies).
-	/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/gu,
-	// Provider key prefixes: sk-..., ghp_/gho_/ghu_/ghs_/ghr_, github_pat_, AKIA..., xoxb-...
-	/\b(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,})\b/gu,
-	// JWTs (three base64url segments).
-	/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{6,}\b/gu,
-];
+/** Only outbound context copies are masked; original history and HTTP auth are untouched. */
+export const REDACTED_MARKER = "【这是脱敏后的密钥片段】";
 
-function isPlaceholderValue(value: string): boolean {
-	return /\[REDACTED\]/iu.test(value) || /^(?:redacted|<[^>]+>|x+|-+)$/iu.test(value) || /^\$?[A-Z_][A-Z0-9_.]*$/u.test(value);
+const SECRET_FIELD = /(?:api[_-]?key|private[_-]?key|secret(?:[_-]?key)?|access[_-]?key|client[_-]?key|token|password|passwd|pwd|passphrase|credential)s?$/iu;
+const NON_SECRET_FIELD = /^(?:max|min|total|num|input|output|prompt|completion|cached|context)[_-]?tokens?$|^(?:is|has|no|use|enable|disable)[_-]?(?:token|secret|credential)$/iu;
+function isSecretField(key: string): boolean {
+	return SECRET_FIELD.test(key) && !NON_SECRET_FIELD.test(key);
 }
 
-/** Replace credential-like literals in a string with [REDACTED]. Idempotent. */
+// Known literals, not entropy guesses: a long identifier or hash alone is not a credential.
+const LITERAL_RULES = [
+	/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/gu,
+	/\b(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,})\b/gu,
+	/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{6,}\b/gu,
+	/\b(?:AIza[0-9A-Za-z_-]{35}|glpat-[0-9A-Za-z_-]{20,}|npm_[0-9A-Za-z]{36}|hf_[0-9A-Za-z]{30,}|gsk_[0-9A-Za-z]{20,}|(?:sk|rk)_live_[0-9A-Za-z]{16,})\b/gu,
+];
+const QUOTED_VALUE = String.raw`(?:"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|\x60(?:[^\x60\\\n]|\\.)*\x60)`;
+const ASSIGNMENT_RE = new RegExp(
+	String.raw`["'\x60]?(?<![\w$-])([\w$-]+)["'\x60]?[ \t]*(?::=|:|=(?!=))[ \t]*(${QUOTED_VALUE}|\$\{[^}\n]+\}|[A-Za-z0-9_$+/.=-]+)`, "giu",
+);
+const AUTH_LITERAL_RE = /["']?\b(?:proxy[-_])?authorization["']?[ \t]*:[ \t]*["']?(?:Bearer|Basic|Token)[ \t]+([A-Za-z0-9._~+/=-]+)["']?/giu;
+const SCHEME_RE = /\b(?:Bearer|Basic)[ \t]+([A-Za-z0-9._~+/=-]{12,})/giu;
+// Exclude the complete code line, not a partially parsed value expression.
+// If it continues on another line, exclude the containing text block instead.
+const AUTH_CODE_LINE_RE = /^[^\r\n]*["'\x60]?(?<![\w$-])(?:proxy[-_])?authorization["'\x60]?\]?[ \t]*(?::|=(?!=)|,)([^\r\n]*)\r?$/gimu;
+const QUOTED_START_RE = new RegExp(`^${QUOTED_VALUE}`, "u");
+const AUTH_FIELD = /^(?:proxy[-_])?authorization$/iu;
+
+function excludeAuthHeaderText(input: string): { text: string; exclusions: number } {
+	let exclusions = 0, multiline = false;
+	const text = input.replace(AUTH_CODE_LINE_RE, (_line, tail: string) => {
+		exclusions++;
+		const value = tail.trim();
+		multiline ||= !value || /\+\s*(?:\/\/.*)?$/u.test(value)
+			|| value.split("(").length > value.split(")").length
+			|| /^["'\x60]/u.test(value) && !QUOTED_START_RE.test(value);
+		return REDACTED_MARKER;
+	});
+	return { text: multiline ? REDACTED_MARKER : text, exclusions };
+}
+const TYPE_WORD = /^(?:string|number|boolean|str|int|float|bool|bytes|any|unknown|void|null|none|nil|undefined|true|false)$/iu;
+
+function isPlaceholderValue(value: string): boolean {
+	return value.includes(REDACTED_MARKER) || /\[REDACTED\]/iu.test(value)
+		|| /^(?:redacted|\*+|x+|-+|<[^>]+>|\$\{[^}]+\}|\$[A-Za-z_]\w*|your[_-][\w-]*|[\w-]*[_-]here)$/iu.test(value)
+		|| /^[A-Z_][A-Z0-9_]*$/u.test(value) && value.includes("_");
+}
+
+/** Mask complete literal assignments, literal auth snippets and known credential formats. Idempotent. */
 export function redactCredentials(input: string): { text: string; redactions: number } {
-	let text = input;
 	let redactions = 0;
-	text = text.replace(ASSIGNMENT_RE, (match, dq: string | undefined, sq: string | undefined) => {
-		const value = dq ?? sq ?? "";
-		if (isPlaceholderValue(value)) return match;
-		redactions++;
-		if (dq !== undefined) return match.replace(`"${dq}"`, '"[REDACTED]"');
-		if (sq !== undefined) return match.replace(`'${sq}'`, "'[REDACTED]'");
-		const sep = match.indexOf("=");
-		const colon = match.indexOf(":");
-		const cut = sep !== -1 ? sep : colon;
-		return `${match.slice(0, cut + 1)}[REDACTED]`;
+	const mask = () => { redactions++; return REDACTED_MARKER; };
+	let text = input.replace(AUTH_LITERAL_RE, (match, value: string) => isPlaceholderValue(value) ? match : mask());
+	text = text.replace(ASSIGNMENT_RE, (match, key: string, raw: string) => {
+		if (!isSecretField(key)) return match;
+		const quoted = /^["'\x60]/u.test(raw);
+		const value = quoted ? raw.slice(1, -1) : raw;
+		if (!value || isPlaceholderValue(value)) return match;
+		if (!quoted && (TYPE_WORD.test(value) || !/\d/u.test(value)
+			|| /^(?:process\.env|os\.environ|config|settings|this|self|req|request)\b/iu.test(value))) return match;
+		return mask();
 	});
-	for (const re of LITERAL_RULES) {
-		text = text.replace(re, () => {
-			redactions++;
-			return "[REDACTED]";
-		});
-	}
-	text = text.replace(BEARER_RE, (_match, scheme: string) => {
-		redactions++;
-		return `${scheme} [REDACTED]`;
-	});
+	text = text.replace(SCHEME_RE, (match, value: string) => isPlaceholderValue(value) ? match : mask());
+	for (const re of LITERAL_RULES) text = text.replace(re, mask);
 	return { text, redactions };
 }
 
-function redactValue(value: unknown): { value: unknown; changed: boolean } {
+function redactValue(value: unknown, excludeAuthHeaders: boolean): { value: unknown; changed: boolean; exclusions: number } {
 	if (typeof value === "string") {
-		const r = redactCredentials(value);
-		return { value: r.text, changed: r.redactions > 0 };
+		const excluded = excludeAuthHeaders ? excludeAuthHeaderText(value) : { text: value, exclusions: 0 };
+		const r = redactCredentials(excluded.text);
+		return { value: r.text, changed: excluded.exclusions > 0 || r.redactions > 0, exclusions: excluded.exclusions };
 	}
 	if (Array.isArray(value)) {
-		let changed = false;
-		const next = value.map((item) => {
-			const r = redactValue(item);
-			if (r.changed) changed = true;
-			return r.value;
-		});
-		return { value: changed ? next : value, changed };
+		const next = value.map(item => redactValue(item, excludeAuthHeaders));
+		const changed = next.some(item => item.changed);
+		return { value: changed ? next.map(item => item.value) : value, changed, exclusions: next.reduce((n, item) => n + item.exclusions, 0) };
 	}
 	if (value && typeof value === "object") {
-		let changed = false;
+		let changed = false, exclusions = 0;
 		const next: Record<string, unknown> = {};
-		for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
-			const r = redactValue(item);
+		for (const [key, item] of Object.entries(value)) {
+			if (excludeAuthHeaders && AUTH_FIELD.test(key)) {
+				changed = true;
+				exclusions++;
+				continue;
+			}
+			const secret = isSecretField(key) && (typeof item === "number"
+				|| typeof item === "string" && !!item && !isPlaceholderValue(item) && !TYPE_WORD.test(item));
+			const r = secret ? { value: REDACTED_MARKER, changed: true, exclusions: 0 } : redactValue(item, excludeAuthHeaders);
 			next[key] = r.value;
-			if (r.changed) changed = true;
+			changed ||= r.changed;
+			exclusions += r.exclusions;
 		}
-		return { value: changed ? next : value, changed };
+		return { value: changed ? next : value, changed, exclusions };
 	}
-	return { value, changed: false };
+	return { value, changed: false, exclusions: 0 };
 }
 
-/** Redact credential-like literals in outbound context messages without mutating inputs. */
-export function redactContextMessages<T>(messages: T[]): T[] {
-	let changed = false;
+function transformContextMessages<T>(messages: T[], excludeAuthHeaders: boolean): { messages: T[]; exclusions: number } {
+	let changed = false, exclusions = 0;
 	const next = messages.map((m) => {
 		if (!m || typeof m !== "object") return m;
 		const msg = m as Record<string, unknown>;
 		// Never rewrite the system prompt (it may intentionally contain docs about keys).
 		if (msg.role === "system") return m;
-		const r = redactValue(msg.content);
+		const r = redactValue(msg.content, excludeAuthHeaders);
 		// Tool call arguments are strings/JSON too.
-		const args = msg.arguments ? redactValue(msg.arguments) : { value: undefined, changed: false };
+		const args = msg.arguments ? redactValue(msg.arguments, excludeAuthHeaders) : { value: undefined, changed: false, exclusions: 0 };
+		exclusions += r.exclusions + args.exclusions;
 		if (!r.changed && !args.changed) return m;
 		changed = true;
 		const out: Record<string, unknown> = { ...msg, content: r.value };
 		if (args.changed) out.arguments = args.value;
 		return out as T;
 	});
-	return changed ? next : messages;
+	return { messages: changed ? next : messages, exclusions };
+}
+
+/** Redact credential-like literals in outbound context messages without mutating inputs. */
+export function redactContextMessages<T>(messages: T[]): T[] {
+	return transformContextMessages(messages, false).messages;
+}
+
+/** Exclude authentication-header entries, not just their values, and count exclusions. */
+export function excludeAuthHeaderContext<T>(messages: T[]): { messages: T[]; exclusions: number } {
+	return transformContextMessages(messages, true);
 }
 
 // Gateway pre-forward credential blocks: reject unambiguous non-key errors
 // (auth service overload, bad provider API key, deleted group) by requiring
 // explicit credential-content wording plus redact-or-new-session instruction.
+// Gateway privacy/compliance block on authentication header code: the snippet itself may
+// not be forwarded, whether or not it carries a real secret. Plain auth failures
+// ("Invalid Authorization header", "Missing authentication header code") must not match.
+const AUTH_HEADER_SUBJECT = /\bauth(?:entication|orization)?[ -]header\s+(?:code|snippet|examples?|values?|strings?)\b|\b(?:includes|contains|carries)\b[^.]{0,60}\b(?:auth(?:entication|orization)?[ -]header|(?:proxy-)?authorization\s*[:=]\s*["']?(?:bearer|basic|token)\b)/iu;
+const CANNOT_FORWARD = /\b(?:cannot|can\s*not|can't|will\s+not|won't|must\s+not|may\s+not|not)\s+be\s+(?:forwarded|sent|transmitted|relayed)\b/iu;
+const EXCLUDE_INSTRUCTION = /\b(?:exclude|remove|omit|drop|strip)\b/iu;
+
+function isAuthHeaderBlock(text: string): boolean {
+	const normalized = text.trim().replace(/\s+/gu, " ");
+	if (/\b(?:no|not|without)\b[^.]{0,60}\b(?:auth(?:entication|orization)?[ -]header)\b|(?:未包含|不包含|没有)[^。]{0,20}(?:认证|鉴权|身份验证)(?:请求头|标头|头)/iu.test(normalized)) return false;
+	const subject = AUTH_HEADER_SUBJECT.test(normalized) || /(?:身份验证|认证|鉴权|授权)(?:请求头|标头|头)(?:代码|片段)/u.test(normalized);
+	const prohibited = CANNOT_FORWARD.test(normalized) || /(?:无法|不能|不可|不得|禁止)[^。.;；]{0,6}(?:转发|发送|传输)/u.test(normalized);
+	const instruction = EXCLUDE_INSTRUCTION.test(normalized) || /(?:排除|移除|删除|剔除)/u.test(normalized);
+	return subject && prohibited && instruction;
+}
+
 const CREDENTIAL_SUBJECT = String.raw`(?:real\s+)?(?:api[\s-]+key|private[\s-]+key|credential|credentials|secret|token|密钥|私钥|凭据)`;
 
 function isCredentialBlock(text: string): boolean {
@@ -313,6 +365,7 @@ export function matchSessionLimit(message: {
 	const text = readInvalidRequestMessage(body);
 	if (text === undefined) return;
 	if (isSessionStopped(text)) return "session-stopped";
+	if (isAuthHeaderBlock(text)) return "auth-header-block";
 	if (isCredentialBlock(text)) return "credential-block";
 	const main = text.trim().replace(TRAILING_NOTE, "");
 	if (/\d\s+\d/u.test(main)) return; // Never turn "1 00" into "100".
@@ -327,6 +380,20 @@ export function matchSessionLimit(message: {
 }
 
 const marked = new WeakSet<object>();
+// Jiti can load this module once per extension; share the manager guard across copies.
+const AUTH_RECOVERIES = Symbol.for("pi.session-rollover.auth-header-recoveries.v1");
+const recoveryGlobals = globalThis as typeof globalThis & { [AUTH_RECOVERIES]?: WeakSet<object> };
+const authHeaderRecoveries = recoveryGlobals[AUTH_RECOVERIES] ??= new WeakSet<object>();
+
+/** Coordinate the single content-cleanup retry, even when the next error changes type. */
+export function setAuthHeaderRecovery(manager: object, pending: boolean): void {
+	if (pending) authHeaderRecoveries.add(manager);
+	else authHeaderRecoveries.delete(manager);
+}
+
+export function isAuthHeaderRecovery(manager: object): boolean {
+	return authHeaderRecoveries.has(manager);
+}
 
 /** Mark a rewritten message so kun-retry leaves it alone. Never serialized. */
 export function markSessionLimit(...messages: object[]): void {

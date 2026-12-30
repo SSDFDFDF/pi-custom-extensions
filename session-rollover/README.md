@@ -64,10 +64,35 @@ This request was blocked before forwarding because it may contain a real API key
 
 1. **不轮换 mimic 标识、不切换模型、不新建会话、不压缩摘要**，保留原会话 ID 和原始错误。
 2. `kun-retry` 同样认领该错误，不追加 `[kun-retry-nl]` 或切换模型。
-3. 开启本会话的出站上下文脱敏：每次 LLM 请求前的 `context` 钩子将消息（工具输出、用户/助手文本、工具调用参数）中的密钥样式子串替换为 `[REDACTED]`，覆盖 PEM 私钥块、`sk-`/`ghp_`/`github_pat_`/`AKIA`/`xox` 等常见前缀、JWT、`Bearer`/`Basic` 认证头、`apiKey`/`secret`/`token`/`password` 等键值赋值（保留环境变量引用、变量赋值和普通占位符）。
+3. 开启本会话的出站上下文脱敏：每次 LLM 请求前的 `context` 钩子将消息（工具输出、用户/助手文本、工具调用参数）中的敏感字面量替换为 `【这是脱敏后的密钥片段】`。例如 `password: 123456`、`apiKey = "..."`、含字面量的 `Authorization: Bearer ...` 整段替换；独立 PEM 私钥块、JWT 和已知密钥前缀也会替换。结构化工具参数保留字段名与工具配对，只替换值。旧 `[REDACTED]`、`***`、`---` 等占位符仍兼容。
 4. **只修改发送给模型的出站副本**，磁盘 JSONL 原始记录、UI 展示和内存会话原记录均保持不变，工具调用与返回配对不受影响。
 5. 交回 Pi 原生重试（需要 `retry.enabled` 且 `maxRetries >= 1`）。同一次用户请求内最多接续 `maxContinuations` 次；达到上限或原生重试不可用时停止，不把错误交回 `kun-retry` 无限重试。
 6. 用户发送新的消息时自动关闭本轮脱敏开关并重置接续预算。模型收到脱敏上下文后应清理源文件/测试中的类密钥字面量（例如改成短占位符），避免下一轮真实工具输出再次带密钥。
+
+扫描采用三类简单规则：**敏感字段名 + 字面量值**、**带字面量的认证头**、**已知密钥格式**。覆盖 `password/passwd/pwd/passphrase`、`secret/token/credential`、`apiKey/privateKey/accessKey/clientKey` 及常见大小写/下划线写法，并补充 Google、GitLab、npm、Hugging Face、Groq、Stripe 的常见密钥前缀。类型声明、环境变量引用、已有占位符和 `max_tokens/token_count` 等计数字段不处理。纯无引号、无数字的普通赋值可能是变量引用，因此不猜测它是否为密码；长字符串或高熵值本身也不足以判定密钥。
+
+这是**报错后的上下文保护**，不是发送前全链路扫描：只在 rollover 开启且已发生凭据拦截后生效，不遍历仓库，不读取凭据文件，不改真正的 HTTP 鉴权头。系统提示、图片、编码后的秘密和独立摘要请求不在这套 `context` 钩子的覆盖保证内。
+
+### 认证头代码合规拦截（auth-header-block）
+
+以下明确要求排除认证头代码的错误与疑似密钥拦截分开识别，但**不是一命中就停止**：
+
+```
+This request includes authentication header code (such as Authorization: Bearer ...). For privacy and compliance, such code cannot be forwarded. Exclude the file or snippet, or start a new session. Your quota and pass rate are unaffected.
+```
+
+识别需同时包含认证头代码主题、明确禁止转发、排除/移除内容的指令；普通 `Invalid Authorization header`、`Missing authentication header` 不会匹配。
+
+启用 rollover 时，按以下简单路径处理：
+
+1. 检查最近一次 `context` 钩子可见的出站消息，确认能找到可排除的认证头代码；**不遍历仓库，也不猜测报错指向哪个文件**。
+2. 将文本中包含认证头条目的整行（包括 `Authorization: Bearer ...`、占位符示例和变量引用）替换成 `【这是脱敏后的密钥片段】`；若跨行继续，则排除该文本块，避免只删除半个表达式。结构化工具参数中的 `Authorization` / `Proxy-Authorization` 字段从出站副本中删除。不是保留认证头代码、只遮住值；同时应用普通凭据脱敏。
+3. 保留原始历史与错误，**不轮换标识、不切模型、不压缩**，交给 Pi 原生重试一次，消耗一次本轮接续预算。`kun-retry` 不追加 nl 提示，也不接手换模型，与插件加载顺序无关。
+4. **找不到可排除的认证头代码、清理后的直接重试仍失败、接续预算用尽或原生重试不可用时才停止**，提示手动排除相关文件或片段。即使失败换成会话封停或上下文上限，也不会转去轮换或压缩。认证头拦截在同一次用户请求内最多自动接续一次，不反复尝试。
+
+用户发送新的消息时，清理开关和本轮预算重置。未启用 rollover 或仅加载 `kun-retry` 时，没有负责内容清理的路径，因此保留原始错误并停止，不把原样请求交给 nl 模式无限重发。`/rollover status` 可查看停止原因，即使通知关闭也有效。
+
+这里只处理钩子可见的消息内容，不修改系统提示、真实 HTTP 鉴权头或源文件，也不保证覆盖编码内容和任意形式的认证代码；需要按网关要求同步清理触发源。
 
 ### 远端会话被封停（session-stopped）
 
@@ -126,7 +151,7 @@ This session was stopped because it may contain a key, token or sign-in credenti
 - 需要 `client-mimic` 提供会话标识轮换；版本过旧、不支持轮换时会明确报错并停止。
 - 全局启用时会让 `client-mimic` 放弃父会话标识继承（见上）。
 - 需要同时重载新版 `kun-retry`（若使用）。开关通过 Pi 事件总线按 sessionManager 对象同步，两边用同一份识别规则，不依赖加载顺序。
-- 未启用时，上述错误完全沿用原有策略，包括 `kun-retry` 的 nl 模式。
+- 未启用时，会话上限与普通凭据拦截沿用原有策略，包括 `kun-retry` 的 nl 模式；明确要求排除认证头代码的错误例外，没有内容清理路径时停止，防止原样重发。
 
 ## 测试
 

@@ -5,7 +5,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { createJiti } from "jiti";
 import { assistant, bounded, deferred, model, offlineSdk } from "../../stream-tail-guard/test/_runtime.mjs";
-import { CALL, CONTEXT, CREDENTIAL, EN_CALL, EN_CONTEXT, EN_ROUND_TURNS, PROVIDER, ROUND } from "./_errors.mjs";
+import { AUTH_HEADER, CALL, CONTEXT, CREDENTIAL, EN_CALL, EN_CONTEXT, EN_ROUND_TURNS, PROVIDER, ROUND, SESSION_STOPPED } from "./_errors.mjs";
 
 const { canAbortRequest } = await createJiti(import.meta.url).import("../../shared/request-control.ts");
 const root = fileURLToPath(new URL("../../", import.meta.url));
@@ -313,7 +313,7 @@ test("offline Pi SDK: rotate → compact when reached → continue", async (t) =
 			assert.equal(p.summaries().length, 0, "no compaction summary request");
 			assert.equal(p.compactions().length, 0, "no compaction");
 			const wire = JSON.stringify(retried.context ?? retried.payload);
-			assert.ok(wire.includes("[REDACTED]"), "redacted marker reached provider request");
+			assert.ok(wire.includes("【这是脱敏后的密钥片段】"), "redacted marker reached provider request");
 			assert.ok(!wire.includes(fakeKey), "credential literal never reached the retry request");
 			assert.ok(wire.includes("call_cred_1"), "tool call/result pairing preserved");
 			const rawJsonl = p.manager.getEntries().find((e) => e.message?.role === "toolResult" && e.message.toolCallId === "call_cred_1");
@@ -326,6 +326,82 @@ test("offline Pi SDK: rotate → compact when reached → continue", async (t) =
 			assert.equal(p.session.model.id, "chat", "model unchanged");
 		}
 	});
+
+	for (const plugins of [[guard, "kun-retry", "client-mimic"], ["kun-retry", "client-mimic", guard]]) {
+		for (const rejection of [undefined, AUTH_HEADER, SESSION_STOPPED, CONTEXT, 'HTTP 503: service unavailable']) {
+			const repeated = rejection !== undefined;
+			await t.test(`auth header block: exclude code then retry once, rejection ${rejection?.slice(0, 50) ?? "none"}, ${plugins.join(", ")}`, async (st) => {
+				config(guard, { globalEnabled: true, notify: false });
+				st.after(() => config(guard, {}));
+				const p = await open(st, sdk, plugins);
+				await p.prompt("baseline");
+				const identity = p.record()?.sessionId;
+				const toolId = "call_auth_1";
+				const source = "Authorization: Bearer ...\npassword: 123456\nconst ok = 1;";
+				const callMsg = { ...assistant(p.session.model), content: [{ type: "toolCall", id: toolId, name: "bash", arguments: { command: "cat example.txt" } }], stopReason: "toolUse" };
+				const resultMsg = { role: "toolResult", toolCallId: toolId, toolName: "bash", content: [{ type: "text", text: source }], isError: false, timestamp: Date.now() };
+				p.manager.appendMessage(callMsg);
+				p.manager.appendMessage(resultMsg);
+				p.session.agent.state.messages.push(callMsg, resultMsg);
+				p.fail(...(repeated ? [AUTH_HEADER, rejection, rejection] : [AUTH_HEADER]));
+				await p.prompt("Inspect the example above");
+				assert.equal(p.turns().length, 3, "baseline + failed request + one cleaned retry");
+				assert.equal(p.retries().length, 1, "no nl retry loop");
+				assert.equal(p.summaries().length, 0);
+				assert.equal(p.compactions().length, 0);
+				const [failed, retried] = p.turns().slice(-2);
+				assert.equal(retried.headers["session-id"], failed.headers["session-id"]);
+				assert.equal(retried.headers["thread-id"], failed.headers["thread-id"]);
+				assert.equal(p.record()?.sessionId, identity);
+				const wire = JSON.stringify(retried.context);
+				assert.ok(wire.includes("【这是脱敏后的密钥片段】"));
+				assert.doesNotMatch(wire, /Authorization|Bearer|123456/iu, "complete prohibited code absent from retry");
+				assert.ok(wire.includes("const ok = 1") && wire.includes(toolId), "unrelated text and tool pairing retained");
+				const original = p.manager.getEntries().find(e => e.message?.role === "toolResult" && e.message.toolCallId === toolId);
+				assert.equal(original.message.content[0].text, source, "original history untouched");
+				assert.equal(resultMsg.content[0].text, source, "in-memory original untouched");
+				assert.equal(p.answers().at(-1).stopReason, repeated ? "error" : "stop");
+				if (repeated) assert.equal(p.answers().at(-1).errorMessage, rejection, "repeat preserves gateway error");
+				assert.ok(p.answers().find(m => m.errorMessage?.startsWith(AUTH_HEADER))?.errorMessage.includes("[session-rollover]"));
+				assert.ok(p.answers().every(m => !m.errorMessage?.includes("kun-retry-nl")));
+				assert.equal(p.session.model.id, "chat");
+				await p.prompt("/rollover status");
+				assert.match(p.notices.at(-1).text, repeated ? /已接续 1\/3.*连续被拒 1 次/ : /已接续 1\/3.*连续被拒 0 次/);
+				if (repeated) assert.match(p.notices.at(-1).text, /停止原因.*排除认证头代码后仍被网关拒绝/);
+				p.failures.length = 0;
+				await p.prompt("new request after local cleanup");
+				assert.equal(p.answers().at(-1).stopReason, "stop");
+			});
+		}
+	}
+
+	for (const enabled of [false, true]) {
+		for (const plugins of [[guard, "kun-retry", "client-mimic"], ["kun-retry", "client-mimic", guard], ["kun-retry", "client-mimic"]]) {
+			await t.test(`auth header block: no cleanup source or owner, rollover ${enabled}, ${plugins.join(", ")}`, async (st) => {
+				config(guard, { globalEnabled: enabled, notify: false });
+				st.after(() => config(guard, {}));
+				const p = await open(st, sdk, plugins);
+				await p.prompt("baseline");
+				const identity = p.record()?.sessionId;
+				p.fail(AUTH_HEADER, AUTH_HEADER, AUTH_HEADER);
+				await p.prompt("Inspect the file above");
+				assert.equal(p.turns().length, 2, "no unchanged resubmission");
+				assert.equal(p.retries().length, 0);
+				assert.equal(p.summaries().length, 0);
+				assert.equal(p.record()?.sessionId, identity);
+				assert.equal(p.answers().at(-1).errorMessage, AUTH_HEADER);
+				assert.equal(p.session.model.id, "chat");
+				if (plugins.includes(guard)) {
+					await p.prompt("/rollover status");
+					assert.match(p.notices.at(-1).text, /已接续 0\/3.*连续被拒 0 次/);
+					assert.match(p.notices.at(-1).text, enabled ? /停止原因.*未在出站上下文中找到/ : /停止原因.*自动接续未开启/);
+				}
+				p.failures.length = 0;
+				await p.prompt("new request after local cleanup");
+				assert.equal(p.answers().at(-1).stopReason, "stop");
+			});
+		}
+	}
 
 	await t.test("credential block stops cleanly after maxContinuations with no nl handoff", async (st) => {
 		config(guard, { maxContinuations: 2 });

@@ -34,6 +34,13 @@ cd ~/.pi/agent/npm && npm uninstall @narumitw/pi-retry
 
 Keep the sibling `../shared/` directory alongside this extension: it supplies the request runtime and control modules shared with stream-tail-guard, and the session-limit rules shared with session-rollover. Kun-retry enables its own request binding and works without stream-tail-guard loaded.
 
+Explicit gateway privacy/compliance rejections prohibiting authentication-header code
+(`auth-header-block`) are owned by session-rollover when enabled: it excludes complete
+header entries from outbound context copies before requesting one native retry. Kun-retry
+leaves that decision alone, without an nl hint or model switch, regardless of load order.
+If session-rollover is disabled or absent, kun-retry preserves the original error and
+stops instead of resubmitting the unchanged request; exclude the file/snippet first.
+
 Restart once when upgrading from an implementation that patched run cancellation. Legacy soft-abort globals and wrappers are not migrated. Subsequent reloads of this version are supported.
 
 Reload or restart each host process that loads this extension; files on disk do not hot-update already running sessions.

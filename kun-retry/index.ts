@@ -25,7 +25,7 @@ import {
 import { bindRetryHooks, formatDelay, installConstantDelayPatch, parseConstantDelayMs } from "./retry-patch.ts";
 import { beginSoftAbort, installSoftAbortPatch } from "./soft-abort.ts";
 import { bindRequestMiddleware } from "../shared/request-runtime.ts";
-import { isSessionLimitMarked, matchSessionLimit, SESSION_LIMIT_TOGGLE, type SessionLimitToggle } from "../shared/session-limit.ts";
+import { isAuthHeaderRecovery, isSessionLimitMarked, matchSessionLimit, SESSION_LIMIT_TOGGLE, type SessionLimitToggle } from "../shared/session-limit.ts";
 import { resolveSession } from "./session-registry.ts";
 import { createRetryStatus } from "./status.ts";
 import { createRetryDiagnostics } from "./diagnostics.ts";
@@ -603,13 +603,22 @@ export default function kunRetry(pi: ExtensionAPI) {
 		owner.watchdog.stop();
 		owner.status.clear();
 		// session-rollover owns recognized gateway session limits once enabled.
-		// - marked: it already rotated the remote identity and asked Pi for one
-		//   native retry, so a second hint or a model switch would fight it;
+		// - marked: it requested native retry after rotation or content cleanup,
+		//   so a second hint or a model switch would fight it;
 		// - unmarked: it deliberately stopped (rotation failed, budget exhausted,
 		//   round limit, compaction running), and nl mode must not loop on the same session.
-		if (isSessionLimitMarked(message) || (guardedManagers.has(ctx.sessionManager) && matchSessionLimit(message))) {
+		if (isSessionLimitMarked(message) || (guardedManagers.has(ctx.sessionManager)
+			&& (matchSessionLimit(message) || message.stopReason === "error" && isAuthHeaderRecovery(ctx.sessionManager)))) {
 			errorStreak = 0;
 			record(owner, "message_end_classified", { stopReason: message.stopReason, reason: "session_limit", rewritten: false });
+			return;
+		}
+		// Rollover may retry only after excluding the prohibited code. Without that
+		// owner, nl mode must not resend the unchanged request or switch models.
+		if (matchSessionLimit(message) === "auth-header-block") {
+			errorStreak = 0;
+			ctx.abort();
+			record(owner, "message_end_classified", { stopReason: message.stopReason, reason: "auth_header_block", rewritten: false });
 			return;
 		}
 		const userCancelled = resolveSession(owner.manager)?._agentRunAbortRequested === true;

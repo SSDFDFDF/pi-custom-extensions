@@ -14,3 +14,5 @@ export const SESSION_STOPPED = `pirten API error (400): {"code":"invalid_request
 export const CREDENTIAL_MESSAGE = 'This request was blocked before forwarding because it may contain a real API key, private key or other credential. Remove or redact it and try again, or start a new session.';
 export const CREDENTIAL = `pirten API error (400): {"code":"invalid_request_error","message":${JSON.stringify(CREDENTIAL_MESSAGE)},"type":"invalid_request_error"}`;
 export const CREDENTIAL_ZH = 'jcpx-tmp API error (400): {"code":"invalid_request_error","message":"检测到请求包含疑似真实密钥/私钥/凭据，已拦截未转发，请移除或脱敏后重试或新开会话","type":"invalid_request_error"}';
+export const AUTH_HEADER_MESSAGE = 'This request includes authentication header code (such as Authorization: Bearer ...). For privacy and compliance, such code cannot be forwarded. Exclude the file or snippet, or start a new session. Your quota and pass rate are unaffected.';
+export const AUTH_HEADER = `pirten API error (400): ${JSON.stringify({ code: 'invalid_request_error', message: AUTH_HEADER_MESSAGE, type: 'invalid_request_error' })}`;

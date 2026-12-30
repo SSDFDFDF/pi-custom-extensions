@@ -5,9 +5,11 @@
 
 import type { ExtensionAPI, ExtensionContext, MessageEndEvent } from "@earendil-works/pi-coding-agent";
 import {
+	excludeAuthHeaderContext,
 	markSessionLimit,
 	matchSessionLimit,
 	redactContextMessages,
+	setAuthHeaderRecovery,
 	SESSION_LIMIT_TOGGLE,
 	withRetryHint,
 	type SessionLimitKind,
@@ -26,6 +28,7 @@ const LIMIT_LABEL: Record<SessionLimitKind, string> = {
 	"manual-limit": "会话上限",
 	"credential-block": "密钥/凭据拦截",
 	"session-stopped": "网关停止会话",
+	"auth-header-block": "认证头代码合规拦截",
 };
 const COMPLETIONS = [
 	["on", "本次开启"],
@@ -38,7 +41,7 @@ const COMPLETIONS = [
 const USAGE = `/${COMMAND} [global] on|off|status`;
 
 type AssistantMessage = Extract<MessageEndEvent["message"], { role: "assistant" }>;
-type CompactionLimit = Exclude<SessionLimitKind, "credential-block" | "session-stopped">;
+type CompactionLimit = Exclude<SessionLimitKind, "credential-block" | "session-stopped" | "auth-header-block">;
 type SessionMode = "off" | "session" | "global";
 const MODE_LABEL: Record<SessionMode, string> = {
 	off: "已关闭",
@@ -60,6 +63,10 @@ interface SessionState {
 	compacting: boolean;
 	/** 本轮的出站上下文脱敏；新的非扩展输入会清除该标志。 */
 	redactContext: boolean;
+	/** 仅在本次请求中排除认证头代码；清理后仍被拒绝则停止。 */
+	excludeAuthHeaders: boolean;
+	/** 最近一次 context 钩子可见的出站上下文，用于确认可清理的来源。 */
+	outboundContext?: unknown[];
 	/** 上次成功显示的页脚，避免每轮重复刷新。 */
 	footer?: string;
 }
@@ -122,6 +129,7 @@ export default function sessionRollover(pi: ExtensionAPI): void {
 	}
 
 	function setMode(manager: object, mode: SessionMode): SessionState {
+		if (mode === "off") setAuthHeaderRecovery(manager, false);
 		const previous = states.get(manager);
 		if (previous?.mode === mode) return previous;
 
@@ -136,6 +144,8 @@ export default function sessionRollover(pi: ExtensionAPI): void {
 			state = {
 				mode, calls: 0, continuations: 0, consecutiveRejections: 0, compacting: false,
 				redactContext: previous?.redactContext ?? false,
+				excludeAuthHeaders: previous?.excludeAuthHeaders ?? false,
+				outboundContext: previous?.outboundContext,
 				footer: previous?.footer,
 			};
 			states.set(manager, state);
@@ -191,6 +201,27 @@ export default function sessionRollover(pi: ExtensionAPI): void {
 		return result;
 	}
 
+	function handleAuthHeaderBlock(ctx: ExtensionContext, state: SessionState, message: AssistantMessage) {
+		if (state.excludeAuthHeaders) {
+			return stop(ctx, "本次请求已尝试排除认证头代码后接续，请手动排除相关文件或片段");
+		}
+		const cleaned = excludeAuthHeaderContext(state.outboundContext ?? []);
+		if (!cleaned.exclusions) {
+			return stop(ctx, "未在出站上下文中找到可排除的认证头代码，请手动排除相关文件或片段");
+		}
+		const retry = nativeRetryStatus(pi);
+		if (retry !== "enabled") {
+			return stop(ctx, retry === "unreadable" ? "无法读取 Pi 原生重试设置" : "触发认证头代码拦截，且 Pi 原生重试已关闭或次数为零");
+		}
+		state.excludeAuthHeaders = true;
+		setAuthHeaderRecovery(ctx.sessionManager, true);
+		state.redactContext = true;
+		state.continuations += 1;
+		updateFooter(ctx, state);
+		notify(ctx, `已找到 ${cleaned.exclusions} 处认证头代码，将从出站副本中整段排除后请求一次原生重试；不更换标识、不切模型、不压缩（第 ${state.continuations}/${config.maxContinuations} 次）。`);
+		return retryResult(message, state);
+	}
+
 	function compactAndContinue(ctx: ExtensionContext, state: SessionState, limit: CompactionLimit): void {
 		const manager = ctx.sessionManager;
 		function finish(error?: Error): void {
@@ -234,18 +265,26 @@ export default function sessionRollover(pi: ExtensionAPI): void {
 		const state = states.get(ctx.sessionManager);
 		if (!state) return;
 		state.redactContext = false;
+		state.excludeAuthHeaders = false;
+		setAuthHeaderRecovery(ctx.sessionManager, false);
+		state.outboundContext = undefined;
 		clearRecoveryOutcome(state);
 		if (!state.continuations) return;
 		state.continuations = 0;
 		updateFooter(ctx, state);
 	});
 
-	// Only active while this session's guard is on and a credential block occurred.
-	// Redacts outbound context copies only; persisted history and tool pairing stay intact.
+	// Remember only the context visible to this hook; never scan files or HTTP headers.
+	// Content cleanup affects outbound copies, preserving history and tool pairing.
 	pi.on("context", (event, ctx) => {
 		const state = states.get(ctx.sessionManager);
-		if (!state || state.mode === "off" || !state.redactContext) return undefined;
-		const messages = redactContextMessages(event.messages);
+		if (!state || state.mode === "off") return undefined;
+		state.outboundContext = event.messages;
+		if (!state.redactContext) return undefined;
+		const messages = state.excludeAuthHeaders
+			? excludeAuthHeaderContext(event.messages).messages
+			: redactContextMessages(event.messages);
+		state.outboundContext = messages;
 		return messages === event.messages ? undefined : { messages };
 	});
 
@@ -261,17 +300,30 @@ export default function sessionRollover(pi: ExtensionAPI): void {
 	pi.on("message_end", (event, ctx) => {
 		const manager = ctx.sessionManager;
 		const state = states.get(manager);
-		if (!state || state.mode === "off" || state.compacting) return undefined;
 		const message = event.message;
-		if (message.role !== "assistant" || ctx.signal?.aborted) return undefined;
+		if (message.role !== "assistant") return undefined;
+		const limit = matchSessionLimit(message);
+		// Without content cleanup, kun-retry must not blindly resend a prohibited snippet.
+		if (limit === "auth-header-block" && (!state || state.mode === "off")) {
+			const reason = "触发认证头代码拦截但自动接续未开启，请手动排除相关文件或片段";
+			return ctx.signal?.aborted ? reportStop(ctx, reason) : stop(ctx, reason);
+		}
+		if (!state || state.mode === "off" || state.compacting || ctx.signal?.aborted) return undefined;
 		// A 2xx header, summary or empty stream is not evidence that the task resumed.
 		if (message.stopReason === "stop" || message.stopReason === "toolUse") {
 			if (message.content?.some(block => block.type === "toolCall" || (block.type === "text" && block.text.trim()))) {
 				clearRecoveryOutcome(state);
+				setAuthHeaderRecovery(manager, false);
 			}
 			return undefined;
 		}
-		const limit = matchSessionLimit(message);
+		// One cleanup attempt only: a changed rejection type must not send the
+		// same blocked task into identity rotation, compaction or another retry.
+		if (state.excludeAuthHeaders && state.pendingRecovery === "retry" && message.stopReason === "error") {
+			state.pendingRecovery = undefined;
+			state.consecutiveRejections += 1;
+			return stop(ctx, "排除认证头代码后仍被网关拒绝，请手动排除相关文件或片段");
+		}
 		if (!limit) return undefined;
 		const pending = state.pendingRecovery;
 		if (pending) {
@@ -286,6 +338,7 @@ export default function sessionRollover(pi: ExtensionAPI): void {
 			return stop(ctx, `本次请求的接续预算已用尽（${state.continuations}/${config.maxContinuations}），当前错误：${LIMIT_LABEL[limit]}`);
 		}
 
+		if (limit === "auth-header-block") return handleAuthHeaderBlock(ctx, state, message);
 		if (limit === "credential-block") return handleCredentialBlock(ctx, state, message);
 
 		if (limit === "session-stopped") {
