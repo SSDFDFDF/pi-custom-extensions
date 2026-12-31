@@ -1536,13 +1536,13 @@ test("interjection config defaults to enabled with 12~28 turns / 60K~130K tokens
 		assert.equal(d.maxTurns, 28);
 		assert.equal(d.chance, 1);
 		assert.equal(d.maxPerIdentity, 2);
-		assert.ok(DEFAULT_INTERJECTION_PROMPTS.length >= 30);
+		assert.ok(DEFAULT_INTERJECTION_PROMPTS.length === 50, "50 built-in interjection prompts");
 		assert.equal(new Set(DEFAULT_INTERJECTION_PROMPTS).size, DEFAULT_INTERJECTION_PROMPTS.length, "no duplicate prompts");
 		for (const prompt of DEFAULT_INTERJECTION_PROMPTS) {
 			assert.ok(prompt.length >= 12 && prompt.length <= 50, `natural sentence length >=12 chars: ${prompt} (${prompt.length})`);
 			// Side-effect safety: no question marks, no extra testing/checking/file-reading chores,
 			// no hint that the model is stuck, and no early "report summary" trigger.
-			assert.doesNotMatch(prompt, /[?？]|测试|检查|扫一眼|确认结果|汇报|换个思路|反复试|顺手改|边界处理/u, `prompt must not steer task execution: ${prompt}`);
+			assert.doesNotMatch(prompt, /[?？]|测试|检查|扫一眼|确认结果|汇报|总结|换个思路|反复试|顺手改|边界处理/u, `prompt must not steer task execution: ${prompt}`);
 		}
 
 		writeFileSync(file, JSON.stringify({ interjection: { enabled: false, minTurns: 40, maxTurns: 10, chance: 5, maxPerIdentity: 0, prompts: ["自定义话术"] } }));
