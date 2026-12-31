@@ -630,7 +630,7 @@ test("offline Pi SDK: rotate → compact when reached → continue", async (t) =
 			assert.equal(new Set(p.turns().map(r => r.headers["session-id"])).size, 4, "every attempt uses a new remote session");
 			for (const turn of p.turns().slice(1)) {
 				const wire = JSON.stringify(turn.context);
-				assert.ok(wire.includes("请勿原样重新读取"), "omitted-output guidance reached model");
+				assert.ok(wire.includes("【该工具输出可能包含敏感资料限制已省略；请不要原样重读，请改用摘要或跳过二进制提取证据文件】"), "exact omitted-output note reached model");
 				assert.ok(!wire.includes("123456"), "triggering tool output omitted, not merely redacted");
 				assert.ok(wire.includes("call_sens_1"), "tool call/result pairing preserved");
 			}
@@ -672,7 +672,7 @@ test("offline Pi SDK: rotate → compact when reached → continue", async (t) =
 			assert.notEqual(retried.headers["session-id"], failed.headers["session-id"], "new remote session used");
 			const wire = JSON.stringify(retried.context);
 			assert.ok(!wire.includes("0x142225c1d") && !wire.includes("binary string dump"), "non-key trigger removed from outbound retry");
-			assert.ok(wire.includes("请勿原样重新读取") && wire.includes(toolId));
+			assert.ok(wire.includes("【该工具输出可能包含敏感资料限制已省略；请不要原样重读，请改用摘要或跳过二进制提取证据文件】") && wire.includes(toolId));
 			assert.ok(p.manager.getEntries().find(e => e.message?.toolCallId === toolId).message.content[0].text.includes("0x142225c1d"), "persisted history untouched");
 			assert.ok(p.answers().every(m => !m.errorMessage?.includes("kun-retry-nl")));
 		});

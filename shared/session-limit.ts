@@ -296,7 +296,7 @@ export function excludeAuthHeaderContext<T>(messages: T[]): { messages: T[]; exc
 }
 
 /** Placeholder written into omitted toolResult copies; toolCallId pairing is kept. */
-export const OMITTED_TOOL_OUTPUT_NOTE = "【该工具输出已因触发网关敏感资料限制从出站上下文中省略。请勿原样重新读取或 cat 相同原文；请改用只含统计、文件名或概括结果的命令，或先继续其他工作。】";
+export const OMITTED_TOOL_OUTPUT_NOTE = "【该工具输出可能包含敏感资料限制已省略；请不要原样重读，请改用摘要或跳过二进制提取证据文件】";
 
 function toolResultKey(msg: Record<string, unknown>, index: number): string {
 	return typeof msg.toolCallId === "string" && msg.toolCallId ? `call:${msg.toolCallId}` : `pos:${String(msg.timestamp ?? index)}`;

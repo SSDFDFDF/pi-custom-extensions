@@ -304,7 +304,7 @@ test("new confidential/restricted session stop progressively omits tool outputs 
 		for (const id of expectedOmittedIds) {
 			const tr = out.find(m => m.toolCallId === id);
 			assert.ok(tr, `pairing kept for ${id}`);
-			assert.ok(JSON.stringify(tr.content).includes("请勿原样重新读取"), `placeholder on ${id}`);
+			assert.equal(tr.content[0].text, "【该工具输出可能包含敏感资料限制已省略；请不要原样重读，请改用摘要或跳过二进制提取证据文件】", `exact placeholder on ${id}`);
 			assert.ok(!JSON.stringify(tr.content).includes("binary dump"), `original content omitted on ${id}`);
 		}
 		for (const id of notOmittedIds) {
