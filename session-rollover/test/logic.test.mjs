@@ -770,6 +770,9 @@ function harness({
 		events: { emit: (_, data) => toggles.push(data) },
 		registerCommand: (name, options) => { assert.equal(name, "rollover"); command = options; },
 		sendUserMessage: (content, options) => sent.push({ content, options }),
+		sendMessage: (message, options) => {
+			if (options?.triggerTurn) sent.push({ content: "", customType: message.customType, message, options });
+		},
 	});
 	if (rotate) {
 		globalThis[registry].set(id, {
@@ -947,7 +950,7 @@ test("switching scope preserves pending compaction; only its first callback cont
 	pending.onComplete({ summary: "first" });
 	pending.onComplete({ summary: "duplicate" });
 	pending.onError(new Error("late failure"));
-	assert.deepEqual(h.sent.map(s => s.content), ["updated"]);
+	assert.equal(h.sent.length, 1); assert.equal(h.sent[0].customType, "session-rollover-continue");
 	assert.match(h.notices.at(-1).text, /上下文已整理，已更换全新远端会话标识/);
 	assert.equal(h.statuses.at(-1).text, "↻G 1/3 0/100");
 });
@@ -995,7 +998,7 @@ test("round caps and regex-only matches rotate, compact and continue even below 
 		assert.match(h.notices.at(-1).text, /上下文已整理，已更换全新远端会话标识/);
 	}
 	assert.equal(h.sent.length, limits.length, "one continuation per recognized limit");
-	assert.deepEqual(h.sent.at(-1).options, { deliverAs: "followUp", expandPromptTemplates: false });
+	assert.equal(h.sent.at(-1).customType, "session-rollover-continue"); assert.equal(h.sent.at(-1).options.triggerTurn, true);
 	await h.command("status");
 	assert.match(h.notices.at(-1).text, /已接续 1\/3/);
 });
@@ -1089,8 +1092,9 @@ test("compaction runs before rotation, and compaction is followed by one continu
 	assert.equal(h.end(failure(CONTEXT)), undefined);
 	assert.deepEqual(order, ["compact", "rotate"]);
 	assert.equal(h.sent.length, 1);
+	assert.equal(h.sent[0].customType, "session-rollover-continue");
+	assert.equal(h.sent[0].options.triggerTurn, true);
 	assert.equal(h.sent[0].options.deliverAs, "followUp");
-	assert.equal(h.sent[0].options.expandPromptTemplates, false);
 	assert.match(h.notices.at(-1).text, /上下文已整理，已更换全新远端会话标识/);
 });
 
@@ -1359,7 +1363,7 @@ test("rollover-managed compaction rewrites preparation to summary-only and packs
 		h.end(failure(ROUND));
 		assert.deepEqual(order, ["compact", "rotate"], "summary completes before identity rotation");
 		assert.equal(h.sent.length, 1);
-		assert.equal(h.sent[0].content, "继续", "concise continuation prompt, no self-report");
+		assert.equal(h.sent[0].customType, "session-rollover-continue", "internal trigger, not a user message");
 	});
 });
 
@@ -1383,16 +1387,27 @@ test("context hook omits pre-compaction retained tail only for rollover summary-
 	assert.equal(out2[1].content[0].text, "OLD_RETAINED_ASSISTANT");
 });
 
-test("legacy default continuePrompt in on-disk config is migrated to concise default, custom prompts kept", async () => {
+test("legacy continuePrompt in on-disk config is ignored cleanly and compaction never sends a user message", async () => {
 	const { loadConfig } = await jiti.import("../config.ts");
 	const dir = mkdtempSync(join(tmpdir(), "rollover-cfg-"));
 	try {
 		const file = join(dir, "session-rollover.config.json");
-		writeFileSync(file, JSON.stringify({ continuePrompt: "提示：此前本会话的全部消息与上下文均完整保留。请从中断处继续当前任务，不要重复已经完成的步骤，也不要重新开头。", globalEnabled: true }));
-		assert.equal(loadConfig(file).continuePrompt, "继续");
-		writeFileSync(file, JSON.stringify({ continuePrompt: "自定义接续提示" }));
-		assert.equal(loadConfig(file).continuePrompt, "自定义接续提示");
+		writeFileSync(file, JSON.stringify({ continuePrompt: "继续", globalEnabled: true }));
+		const cfg = loadConfig(file);
+		assert.equal(cfg.globalEnabled, true);
+		assert.equal("continuePrompt" in cfg, false, "continuePrompt is no longer a config field");
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+test("internal continuation marker is stripped from outbound context so only one user message remains", async () => {
+	const h = await enabledHarness();
+	const summaryMsg = { role: "compactionSummary", summary: "前序任务摘要内容", timestamp: 1_000 };
+	const marker = { role: "custom", customType: "session-rollover-continue", content: "", display: false, timestamp: 2_000 };
+	const out = h.hooks.get("context")({ messages: [summaryMsg, marker] }, h.ctx).messages;
+	assert.equal(out.length, 1, "marker removed; only background user message is sent");
+	assert.equal(out[0].role, "user");
+	assert.ok(out[0].content[0].text.includes("前序任务摘要内容"));
+	assert.doesNotMatch(JSON.stringify(out), /session-rollover-continue/);
 });

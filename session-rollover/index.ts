@@ -25,6 +25,7 @@ import {
 	packCompactedHistoryToFile,
 	prepareSummaryOnlyCompaction,
 	isSummaryOnlyKeptId,
+	INTERNAL_TRIGGER_TYPE,
 	sanitizeSummaryMessages,
 } from "./context.ts";
 import { rotateRemoteIdentity } from "./service.ts";
@@ -311,7 +312,14 @@ export default function sessionRollover(pi: ExtensionAPI): void {
 			notify(ctx, error
 				? "没有可压缩的历史，已更换全新远端标识并直接继续任务。"
 				: "上下文已整理，已更换全新远端会话标识；摘要与前序记录文件将作为背景发送并继续任务。");
-			pi.sendUserMessage(config.continuePrompt, { deliverAs: "followUp", expandPromptTemplates: false });
+			// Kick off a turn without appending another visible user message:
+			// this internal marker is stripped in the `context` hook so the model's
+			// final input message IS the background summary itself (no "继续", no
+			// consecutive user messages).
+			pi.sendMessage(
+				{ customType: INTERNAL_TRIGGER_TYPE, content: "", display: false },
+				{ triggerTurn: true, deliverAs: "followUp" },
+			);
 		}
 
 		state.summaryOnlyCompaction = true;

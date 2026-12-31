@@ -4,6 +4,12 @@ import { randomUUID } from "node:crypto";
 
 /** Prefix marking a compaction whose retained history must be summary-only. */
 export const SUMMARY_ONLY_KEPT_ID_PREFIX = "rollover-summary-only-";
+/**
+ * Invisible local-only custom message used to kick off a turn after compaction on a fresh
+ * remote identity. Stripped from outbound context copies so the model sees only the single
+ * summary-background user message at the tail -- never a second "continue" user message.
+ */
+export const INTERNAL_TRIGGER_TYPE = "session-rollover-continue";
 
 const COMPACTED_USER_RE = /The conversation history before this point was compacted into the following summary:\s*<summary>\s*([\s\S]*?)\s*<\/summary>/u;
 
@@ -72,6 +78,10 @@ export function sanitizeSummaryMessages<T>(
 	for (const item of messages) {
 		if (!item || typeof item !== "object") { next.push(item); continue; }
 		const msg = item as Record<string, unknown>;
+		if (msg.role === "custom" && msg.customType === INTERNAL_TRIGGER_TYPE) {
+			changed = true;
+			continue;
+		}
 		const ts = typeof msg.timestamp === "number" ? msg.timestamp : undefined;
 
 		if (msg.role === "compactionSummary" && typeof msg.summary === "string") {

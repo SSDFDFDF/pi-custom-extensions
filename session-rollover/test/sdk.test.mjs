@@ -296,9 +296,16 @@ test("offline Pi SDK: rotate → compact when reached → continue", async (t) =
 			assert.notEqual(continued.headers["x-codex-window-id"], before.headers["x-codex-window-id"], "clean window chain on rotated identity");
 			assert.equal(p.retries().length, 0, "no native retry when original error turn was aborted for compaction");
 			assert.equal(p.answers().at(-1).stopReason, "stop");
-			assert.equal(p.manager.getEntries().filter((e) => e.message?.role === "user").length, usersBefore + 2, "short continuation message only");
+			// Only the user's real prompt "continue the task" is stored as a user message;
+			// the continuation itself uses a local-only custom marker (not persisted as user).
+			assert.equal(p.manager.getEntries().filter((e) => e.message?.role === "user").length, usersBefore + 1, "no extra persisted user continuation message");
+			const msgList = continued.context.messages ?? continued.context;
+			const roles = msgList.map((m) => m.role);
+			const userCount = roles.filter((r) => r === "user").length;
+			assert.equal(userCount, 1, `exactly ONE user message on the wire (got roles ${JSON.stringify(roles)})`);
+			assert.equal(roles.at(-1), "user", "last outbound message is the background user note itself, not a second user message");
 			const wire = JSON.stringify(continued.context);
-			assert.doesNotMatch(wire, /compacted into the following summary|上下文均完整保留/iu);
+			assert.doesNotMatch(wire, /compacted into the following summary|<summary>|上下文均完整保留|session-rollover-continue/iu);
 			assert.ok(wire.includes("以下是当前任务已有的工作背景与进展记录"));
 			// Persisted history keeps the original pre-compaction assistant messages.
 			assert.ok(p.manager.getEntries().filter((e) => e.message?.role === "assistant").length > 0);
