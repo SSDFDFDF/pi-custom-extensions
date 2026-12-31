@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -82,7 +82,7 @@ async function open(t, sdk, plugins, { eventBus, sameId, holdSummary, retry, pro
 							? [{ type: "toolCall", id: `progress_${requests.length}`, name: "progress", arguments: {} }]
 							: attempt?.empty ? [] : attempt?.thinking
 								? [{ type: "thinking", thinking: "still thinking" }]
-								: [{ type: "text", text: summary ? "offline summary" : "offline answer" }];
+								: [{ type: "text", text: summary ? `offline summary #${requests.length}` : "offline answer" }];
 						stream.push({ type: "done", reason: message.stopReason, message });
 					}
 				} catch (err) {
@@ -196,10 +196,13 @@ test("offline Pi SDK: rotate → compact when reached → continue", async (t) =
 				await until(() => p.session.isIdle && p.turns().length === turnsBefore + 2, error);
 				const [failed, continued] = p.turns().slice(-2);
 				const [summary] = p.summaries().slice(summariesBefore);
-				assert.notEqual(summary.headers["session-id"], failed.headers["session-id"], "rotated before compaction");
-				assert.equal(continued.headers["session-id"], summary.headers["session-id"], "continued with the fresh identity");
+				assert.equal(summary.headers["session-id"], failed.headers["session-id"], "compaction summary completes before rotation");
+				assert.notEqual(continued.headers["session-id"], failed.headers["session-id"], "continued on a fresh session id");
 				assert.notEqual(continued.headers["thread-id"], failed.headers["thread-id"]);
 				assert.ok(!continued.headers["x-codex-parent-thread-id"], "independent root, no parent");
+				const wire = JSON.stringify(continued.context);
+				assert.doesNotMatch(wire, /compacted into the following summary|<summary>|完整保留/iu, "no compaction markers on new session request");
+				assert.ok(wire.includes("以下是当前任务已有的工作背景与进展记录"), "natural background note sent instead");
 				identities.add(continued.headers["session-id"]);
 				assert.equal(p.summaries().length, summariesBefore + 1, "exactly one summary request");
 				assert.equal(p.compactions().length, compactionsBefore + 1);
@@ -210,7 +213,7 @@ test("offline Pi SDK: rotate → compact when reached → continue", async (t) =
 			assert.equal(identities.size, errors.length, "every limit used a fresh identity");
 			assert.equal(p.retries().length, 0, "no native retry on the compaction path");
 			assert.equal(p.session.model.id, "chat", "no model switch");
-			assert.equal(p.noticesFor("session-rollover:").filter(n => /先压缩上下文再继续/.test(n.text)).length, errors.length);
+			assert.equal(p.noticesFor("session-rollover:").filter(n => /先整理摘要并打包前序记录/.test(n.text)).length, errors.length);
 			assert.ok(p.turns().every(r => r.control), "request ownership intact");
 		});
 
@@ -270,7 +273,7 @@ test("offline Pi SDK: rotate → compact when reached → continue", async (t) =
 			assert.equal(p.answers().at(-1).stopReason, "stop");
 		});
 
-		await t.test(`context limit: rotate before compaction, real summary, then continue; guard index ${at}`, async (st) => {
+		await t.test(`context limit: compact first, then rotate identity and continue; guard index ${at}`, async (st) => {
 			const p = await open(st, sdk, plugins);
 			await p.prompt("one");
 			await p.prompt("/rollover on");
@@ -282,19 +285,24 @@ test("offline Pi SDK: rotate → compact when reached → continue", async (t) =
 			await until(() => p.session.isIdle && p.turns().length === turnsBefore + 2, "compaction and continuation");
 			assert.equal(p.summaries().length, 1, "exactly one summary request");
 			const [summary] = p.summaries();
-			assert.notEqual(summary.headers["session-id"], before.headers["session-id"], "rotated before compaction");
-			assert.notEqual(summary.headers["thread-id"], before.headers["thread-id"]);
-			assert.notEqual(summary.headers["x-codex-window-id"], before.headers["x-codex-window-id"]);
-			assert.notEqual(summary.sessionId, before.sessionId, "summary does not reuse the exhausted routing id");
+			assert.equal(summary.headers["session-id"], before.headers["session-id"], "summary completes before rotation");
 			assert.equal(p.compactions().length, 1);
 			assert.match(p.compactions()[0].summary, /offline summary/);
 			assert.equal(p.compactions()[0].fromHook, false, "native compaction, not a fake checkpoint");
+			assert.notEqual(p.compactions()[0].firstKeptEntryId, undefined);
 			const continued = p.turns().at(-1);
-			assert.equal(continued.headers["session-id"], summary.headers["session-id"], "same fresh identity after compaction");
-			assert.equal(p.retries().length, 0, "no native retry on the compaction path");
+			assert.notEqual(continued.headers["session-id"], before.headers["session-id"], "fresh remote session after compaction");
+			assert.notEqual(continued.headers["thread-id"], before.headers["thread-id"]);
+			assert.notEqual(continued.headers["x-codex-window-id"], before.headers["x-codex-window-id"], "clean window chain on rotated identity");
+			assert.equal(p.retries().length, 0, "no native retry when original error turn was aborted for compaction");
 			assert.equal(p.answers().at(-1).stopReason, "stop");
-			assert.equal(p.manager.getEntries().filter((e) => e.message?.role === "user").length, usersBefore + 2);
-			assert.ok(p.noticesFor("session-rollover:").some((n) => /压缩完成/.test(n.text)));
+			assert.equal(p.manager.getEntries().filter((e) => e.message?.role === "user").length, usersBefore + 2, "short continuation message only");
+			const wire = JSON.stringify(continued.context);
+			assert.doesNotMatch(wire, /compacted into the following summary|上下文均完整保留/iu);
+			assert.ok(wire.includes("以下是当前任务已有的工作背景与进展记录"));
+			// Persisted history keeps the original pre-compaction assistant messages.
+			assert.ok(p.manager.getEntries().filter((e) => e.message?.role === "assistant").length > 0);
+			assert.ok(p.noticesFor("session-rollover:").some((n) => /上下文已整理，已更换全新远端会话标识/.test(n.text)));
 			// Only agent-loop requests own the session's request control; a summary is not one.
 			assert.ok(p.turns().every((r) => r.control));
 			assert.ok(p.summaries().every((r) => r.control === false));
@@ -733,7 +741,7 @@ test("offline Pi SDK: rotate → compact when reached → continue", async (t) =
 			const p = await open(st, sdk, ["client-mimic", guard, "kun-retry"]);
 			await p.prompt("/rollover on");
 			const before = p.record();
-			for (const failure of [throttled, { text: CONTEXT }]) {
+			for (const failure of [throttled, { text: CALL }]) {
 				p.failures.push(failure);
 				await p.prompt("inactive");
 				assert.equal(p.answers().at(-1).errorMessage, failure.text);
@@ -830,4 +838,82 @@ test("offline Pi SDK: rotate → compact when reached → continue", async (t) =
 		assert.equal(p.noticesFor("session-rollover:").filter((n) => !/已启用/.test(n.text)).length, 0);
 		assert.equal(p.compactions().length, 0);
 	});
+
+	await t.test("rotated+compacted session sends ONLY summary background and reference path, zero old tail assistants", async (st) => {
+		config(guard, { globalEnabled: true, packCompactedHistoryToFile: true });
+		st.after(() => config(guard, {}));
+		const p = await open(st, sdk, ["kun-retry", guard, "client-mimic"]);
+		// Seed rich real history with recognizable old assistant texts
+		const u = { role: "user", content: [{ type: "text", text: "EARLY_USER_MARKER_老需求" }], timestamp: Date.now() - 10_000 };
+		const a1 = { ...assistant(p.session.model), content: [{ type: "text", text: "OLD_ASSISTANT_MARKER_旧实现说明" }], timestamp: Date.now() - 9_000 };
+		const a2 = { ...assistant(p.session.model), content: [{ type: "toolCall", id: "old_tc_1", name: "bash", arguments: { command: "echo OLD_TOOL_MARKER" } }], stopReason: "toolUse", timestamp: Date.now() - 8_000 };
+		const tr = { role: "toolResult", toolCallId: "old_tc_1", toolName: "bash", content: [{ type: "text", text: "TOOL_OUTPUT_MARKER_12345" }], isError: false, timestamp: Date.now() - 7_000 };
+		for (const m of [u, a1, a2, tr]) { p.manager.appendMessage(m); p.session.agent.state.messages.push(m); }
+
+		const idBefore = p.record()?.sessionId;
+		const headerBefore = p.turns().length;
+		p.fail(EN_CONTEXT);
+		await p.prompt("continue after context cap");
+		await until(() => p.session.isIdle && p.turns().length >= headerBefore + 2, "compact then rotate then continue");
+
+		const continued = p.turns().at(-1);
+		const compEntry = p.compactions().at(-1);
+		assert.ok(compEntry, "compaction recorded");
+		assert.notEqual(continued.headers["session-id"], compEntry && idBefore, "fresh session id on main request");
+		assert.notEqual(continued.headers["thread-id"], idBefore, "fresh thread id on main request");
+		assert.notEqual(p.record()?.sessionId, idBefore, "remote session rotated after compaction");
+		const wire = JSON.stringify(continued.context);
+		// 1. No compaction wrapper
+		assert.doesNotMatch(wire, /compacted into the following summary|<summary>|上下文均完整保留/iu);
+		// 2. Summary body present as natural background
+		assert.ok(wire.includes(compEntry.summary.slice(0, 30)) && wire.includes("以下是当前任务已有的工作背景与进展记录"), "summary body sent as background");
+		// 3. ZERO old retained tail messages
+		assert.ok(!wire.includes("EARLY_USER_MARKER_老需求") && !wire.includes("OLD_ASSISTANT_MARKER_旧实现说明") && !wire.includes("TOOL_OUTPUT_MARKER_12345"), "no retained pre-compaction tail messages in outbound context");
+		// 4. Reference archive file exists and is linked in the background note
+		const refsDir = join(process.env.PI_CODING_AGENT_DIR, "session-rollover-refs");
+		assert.ok(existsSync(refsDir), "refs directory created");
+		const mdFiles = readdirSync(refsDir).filter(f => f.includes(compEntry.id) && f.endsWith(".md"));
+		assert.ok(mdFiles.length >= 1, "reference markdown written");
+		const mdContent = readFileSync(join(refsDir, mdFiles[0]), "utf8");
+		assert.ok(mdContent.includes("OLD_ASSISTANT_MARKER_旧实现说明"), "reference file contains detailed history");
+		assert.ok(wire.includes(mdFiles[0]), "reference file path linked in user background message");
+		// 5. Original JSONL/session entries remain intact
+		assert.ok(p.manager.getEntries().some(e => e.message?.content?.[0]?.text === "OLD_ASSISTANT_MARKER_旧实现说明"), "original session history untouched");
+	});
+
+	await t.test("same session id local auto compaction is blocked when enabled and allowed when disabled", async (st) => {
+		config(guard, { globalEnabled: true, blockAutoCompaction: true });
+		st.after(() => config(guard, {}));
+		// Tight local threshold so Pi auto-compaction would normally fire around a few turns.
+		const p = await open(st, sdk, ["kun-retry", guard, "client-mimic"]);
+		// Lower keepRecentTokens/reserve via settings? Instead drive session_before_compact directly with reason 'threshold'.
+		await p.prompt("seed 1");
+		await p.prompt("seed 2");
+		const idBefore = p.record()?.sessionId;
+		const compsBefore = p.compactions().length;
+		const branch = p.manager.getBranch();
+		const kept = branch.find(e => e.type === "message");
+		const prep = {
+			firstKeptEntryId: kept.id,
+			messagesToSummarize: branch.filter(e => e.type === "message").map(e => e.message),
+			turnPrefixMessages: [], isSplitTurn: false, tokensBefore: 50_000, fileOps: { read: new Set(), edited: new Set() },
+			settings: { enabled: true, reserveTokens: 1, keepRecentTokens: 1 },
+		};
+		assert.ok(prep, "preparation available");
+		const blocked = await p.session.extensionRunner.emit({
+			type: "session_before_compact", preparation: prep, branchEntries: p.manager.getBranch(),
+			customInstructions: undefined, reason: "threshold", willRetry: false, signal: new AbortController().signal,
+		});
+		assert.deepEqual(blocked, { cancel: true }, "threshold auto compaction cancelled while enabled");
+		assert.equal(p.compactions().length, compsBefore, "no compaction entry written");
+		assert.equal(p.record()?.sessionId, idBefore, "session identity unchanged");
+
+		await p.prompt("/rollover global off");
+		const allowed = await p.session.extensionRunner.emit({
+			type: "session_before_compact", preparation: prep, branchEntries: p.manager.getBranch(),
+			customInstructions: undefined, reason: "threshold", willRetry: false, signal: new AbortController().signal,
+		});
+		assert.equal(allowed, undefined, "allowed again after rollover off");
+	});
+
 });

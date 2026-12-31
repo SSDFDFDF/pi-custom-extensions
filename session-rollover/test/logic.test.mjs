@@ -3,6 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { beforeEach, test } from "node:test";
+import { buildSessionContext as piBuildSessionContext } from "@earendil-works/pi-coding-agent";
 import { createJiti } from "jiti";
 import { AUTH_HEADER, AUTH_HEADER_MESSAGE, CALL, CONTEXT, CREDENTIAL, CREDENTIAL_MESSAGE, CREDENTIAL_ZH, EN_CALL, EN_CALL_MESSAGE, EN_CALL_ACCOUNTING, EN_CALL_ACCOUNTING_MESSAGE, EN_CONTEXT, EN_CONTEXT_MESSAGE, EN_ROUND_TURNS, EN_ROUND_TURNS_MESSAGE, PROVIDER, ROUND, SENSITIVE_SESSION_STOPPED, SENSITIVE_SESSION_STOPPED_MESSAGE, SESSION_STOPPED } from "./_errors.mjs";
 
@@ -817,7 +818,7 @@ test("footer follows calls, continuations and compaction even with notifications
 	h.hooks.get("after_provider_response")({ status: 200 }, h.ctx);
 	assert.equal(footer(), "↻G 0/5 1/17");
 	h.end(failure(CALL));
-	assert.equal(footer(), "↻G 1/5 0/17");
+	assert.equal(footer(), "↻G 1/5 0/17", "below thresholds: rotate immediately, no compaction");
 	h.end(failure(CONTEXT));
 	assert.equal(footer(), "↻G 2/5 0/17 压缩中");
 	pending.onComplete({ summary: "s" });
@@ -947,7 +948,7 @@ test("switching scope preserves pending compaction; only its first callback cont
 	pending.onComplete({ summary: "duplicate" });
 	pending.onError(new Error("late failure"));
 	assert.deepEqual(h.sent.map(s => s.content), ["updated"]);
-	assert.match(h.notices.at(-1).text, /压缩完成/);
+	assert.match(h.notices.at(-1).text, /上下文已整理，已更换全新远端会话标识/);
 	assert.equal(h.statuses.at(-1).text, "↻G 1/3 0/100");
 });
 
@@ -989,9 +990,9 @@ test("round caps and regex-only matches rotate, compact and continue even below 
 		h.hooks.get("input")({ source: "interactive" }, h.ctx);
 		const before = order.length;
 		assert.equal(h.end(message), undefined);
-		assert.deepEqual(order.slice(before), ["rotate", "compact"], String(message.errorMessage));
-		assert.match(h.notices.at(-2).text, new RegExp(`${label.source}.*先压缩`));
-		assert.match(h.notices.at(-1).text, /压缩完成/);
+		assert.deepEqual(order.slice(before), ["compact", "rotate"], String(message.errorMessage));
+		assert.match(h.notices.at(-2).text, /先整理摘要并打包前序记录/);
+		assert.match(h.notices.at(-1).text, /上下文已整理，已更换全新远端会话标识/);
 	}
 	assert.equal(h.sent.length, limits.length, "one continuation per recognized limit");
 	assert.deepEqual(h.sent.at(-1).options, { deliverAs: "followUp", expandPromptTemplates: false });
@@ -1010,7 +1011,7 @@ test("a session Pi cannot compact continues with the fresh identity; real failur
 		assert.equal(h.end(failure(CONTEXT)), undefined);
 		assert.equal(h.sent.length, expected, reason);
 		assert.doesNotMatch(h.statuses.at(-1).text, /压缩中/, reason);
-		assert.match(h.notices.at(-1).text, expected ? /没有可压缩的历史.*接续/ : /压缩未完成.*停止自动接续/, reason);
+		assert.match(h.notices.at(-1).text, expected ? /没有可压缩的历史.*更换全新远端标识/ : /压缩未完成.*停止自动接续/, reason);
 	}
 });
 
@@ -1078,7 +1079,7 @@ test("call limit below thresholds: rotate, then one native retry with the origin
 	assert.match(h.notices.at(-1).text, /成功调用 0 次/);
 });
 
-test("rotation happens before compaction, and compaction is followed by one continuation", async () => {
+test("compaction runs before rotation, and compaction is followed by one continuation", async () => {
 	const order = [];
 	const h = await enabledHarness({
 		tokens: 250_138,
@@ -1086,11 +1087,11 @@ test("rotation happens before compaction, and compaction is followed by one cont
 		compact: (options) => { order.push("compact"); options.onComplete({ summary: "s" }); },
 	});
 	assert.equal(h.end(failure(CONTEXT)), undefined);
-	assert.deepEqual(order, ["rotate", "compact"]);
+	assert.deepEqual(order, ["compact", "rotate"]);
 	assert.equal(h.sent.length, 1);
 	assert.equal(h.sent[0].options.deliverAs, "followUp");
 	assert.equal(h.sent[0].options.expandPromptTemplates, false);
-	assert.match(h.notices.at(-1).text, /压缩完成/);
+	assert.match(h.notices.at(-1).text, /上下文已整理，已更换全新远端会话标识/);
 });
 
 test("a rejected rotation, a failed compaction and an exhausted budget all stop without retrying", async () => {
@@ -1224,5 +1225,174 @@ test("missing, incompatible or failing client-mimic services stop instead of ret
 		assert.match(h.notices.at(-1).text, expected);
 		assert.equal(h.aborted.length, 1);
 		assert.deepEqual(h.sent, []);
+	}
+});
+
+test("summary-only compaction preparation covers all old messages and keeps no old tail id", async () => {
+	let capturedPrep;
+	const h = await enabledHarness({
+		compact: options => {
+			options.onComplete({ summary: "ok" });
+		},
+	});
+	// Directly invoke via a compaction in flight: trigger a rollover compaction then inspect before_compact hook.
+	h.ctx.compact = (options) => { capturedPrep = options; };
+	h.end(failure(ROUND));
+	assert.ok(h.statuses.at(-1).text.includes("压缩中"), "rollover compaction is in flight");
+	const userMsg = { role: "user", content: [{ type: "text", text: "first question" }] };
+	const asstMsg = { role: "assistant", content: [{ type: "text", text: "first answer" }] };
+	const prep = {
+		firstKeptEntryId: "some-old-entry",
+		messagesToSummarize: [userMsg],
+		turnPrefixMessages: [asstMsg],
+		isSplitTurn: true,
+	};
+	h.hooks.get("session_before_compact")({ reason: "manual", preparation: prep, branchEntries: [], signal: new AbortController().signal }, h.ctx);
+	assert.equal(prep.isSplitTurn, false);
+	assert.equal(prep.turnPrefixMessages.length, 0);
+	assert.deepEqual(prep.messagesToSummarize, [userMsg, asstMsg]);
+	assert.ok(prep.firstKeptEntryId.startsWith("rollover-summary-only-"), "sentinel id matches no old entry");
+
+	// Verify against real Pi SessionManager projection: zero old messages kept, summary + new messages only.
+	const sdkEntries = [
+		{ type: "message", id: "e1", parentId: null, timestamp: new Date().toISOString(), message: userMsg },
+		{ type: "message", id: "e2", parentId: "e1", timestamp: new Date().toISOString(), message: asstMsg },
+		{ type: "compaction", id: "c1", parentId: "e2", timestamp: new Date().toISOString(), summary: "S", firstKeptEntryId: prep.firstKeptEntryId, tokensBefore: 1000, fromHook: true },
+		{ type: "message", id: "e3", parentId: "c1", timestamp: new Date().toISOString(), message: { ...asstMsg, content: [{ type: "text", text: "brand new reply" }] } },
+	];
+	const byId = new Map(sdkEntries.map(e => [e.id, e]));
+	const projected = piBuildSessionContext(sdkEntries, "e3", byId).messages.filter(m => m.role !== "system");
+	assert.deepEqual(projected.map(m => m.role), ["compactionSummary", "assistant"]);
+	assert.equal(projected[1].content[0].text, "brand new reply");
+});
+
+test("context hook strips compaction wrappers and includes packed reference file path without touching input", async () => {
+	const h = await enabledHarness();
+	// Simulate a compaction with packed reference file registered via session_compact hook
+	const summary = "## Goal\n完成 CPNS 接入\n\n## Progress\n已做一半";
+	const filePath = join(process.env.PI_CODING_AGENT_DIR, "session-rollover-refs", "ref-test.md");
+	// Seed branch entries for packCompactedHistoryToFile via sessionManager mock
+	const branchEntries = [
+		{ type: "message", id: "m1", timestamp: "2026-12-31T00:00:00.000Z", message: { role: "user", content: [{ type: "text", text: "原始用户要求" }] } },
+		{ type: "message", id: "m2", timestamp: "2026-12-31T00:01:00.000Z", message: { role: "assistant", content: [{ type: "text", text: "历史助手回复" }], stopReason: "stop" } },
+		{ type: "compaction", id: "comp-1", timestamp: "2026-12-31T00:02:00.000Z", summary, firstKeptEntryId: "sentinel", tokensBefore: 5000 },
+	];
+	h.ctx.sessionManager.getBranch = () => branchEntries;
+	h.hooks.get("session_compact")({ compactionEntry: branchEntries[2] }, h.ctx);
+
+	const input = [
+		{ role: "compactionSummary", summary, tokensBefore: 5000, timestamp: 12345 },
+		{ role: "user", content: [{ type: "text", text: "继续" }], timestamp: 12346 },
+	];
+	const snapshot = structuredClone(input);
+	const out = h.hooks.get("context")({ messages: input }, h.ctx);
+	assert.ok(out?.messages, "rewritten messages returned");
+	assert.deepEqual(input, snapshot, "original messages untouched");
+	assert.equal(out.messages.length, 2);
+	assert.equal(out.messages[0].role, "user");
+	const text = out.messages[0].content[0].text;
+	assert.ok(text.includes(summary), "summary body preserved");
+	const expectedRefPath = join(process.env.PI_CODING_AGENT_DIR, "session-rollover-refs", "pi-session-comp-1.md");
+	assert.ok(text.includes(expectedRefPath), `reference file path attached: ${text}`);
+	assert.doesNotMatch(text, /compacted|compact 的|<summary>|<\/summary>|tokensBefore/iu, "no compaction wrapper wording");
+
+	// Persisted ref index exists so reload/resume still finds the file mapping.
+	const persistedIndex = JSON.parse(readFileSync(join(process.env.PI_CODING_AGENT_DIR, "session-rollover-refs", `index-pi-session.json`), "utf8"));
+	assert.equal(typeof persistedIndex[summary], "string"); assert.ok(persistedIndex[summary].endsWith("pi-session-comp-1.md"));
+
+	// Also rewrites legacy user-string compaction envelopes.
+	const legacy = [{ role: "user", content: `The conversation history before this point was compacted into the following summary:\n\n<summary>\n${summary}\n</summary>` }];
+	const out2 = h.hooks.get("context")({ messages: legacy }, h.ctx).messages;
+	assert.doesNotMatch(out2[0].content[0].text, /compacted into|<summary>/);
+	assert.ok(out2[0].content[0].text.includes(summary));
+});
+
+test("unmanaged automatic compaction is blocked when rollover enabled, manual and rollover compaction pass", async () => {
+	const h = await enabledHarness();
+	const prep = { firstKeptEntryId: "old-1", messagesToSummarize: [{ role: "user", content: "x" }], turnPrefixMessages: [], isSplitTurn: false };
+	for (const reason of ["threshold", "overflow"]) {
+		const res = h.hooks.get("session_before_compact")({ reason, preparation: prep, branchEntries: [] }, h.ctx);
+		assert.deepEqual(res, { cancel: true }, `${reason} auto compaction cancelled`);
+	}
+	assert.equal(prep.firstKeptEntryId, "old-1", "not rewritten for cancelled auto compaction");
+	// Manual compaction is not blocked.
+	assert.equal(h.hooks.get("session_before_compact")({ reason: "manual", preparation: prep, branchEntries: [] }, h.ctx), undefined);
+	// When rollover is off, nothing is blocked.
+	await h.command("off");
+	assert.equal(h.hooks.get("session_before_compact")({ reason: "threshold", preparation: prep, branchEntries: [] }, h.ctx), undefined);
+	// Config toggle blockAutoCompaction=false disables the guard.
+	writeFileSync(configPath, JSON.stringify({ globalEnabled: false, blockAutoCompaction: false }));
+	await h.command("on");
+	assert.equal(h.hooks.get("session_before_compact")({ reason: "threshold", preparation: prep, branchEntries: [] }, h.ctx), undefined);
+});
+
+test("rollover-managed compaction rewrites preparation to summary-only and packs file before rotating identity", () => {
+	const order = [];
+	const h = harness({
+		rotate: () => { order.push("rotate"); return { rotated: true }; },
+		compact: options => {
+			order.push("compact");
+			// Simulate extensionRunner.emit(session_before_compact) + official compact reading preparation:
+			const prep = {
+				firstKeptEntryId: "keep-99",
+				messagesToSummarize: [{ role: "user", content: "early" }],
+				turnPrefixMessages: [{ role: "assistant", content: "mid", stopReason: "stop" }],
+				isSplitTurn: true,
+				tokensBefore: 100_000,
+			};
+			const res = h.hooks.get("session_before_compact")({ reason: "manual", preparation: prep, branchEntries: [], signal: new AbortController().signal }, h.ctx);
+			assert.equal(res, undefined, "returns undefined so compact-model's own result is not overridden");
+			assert.ok(prep.firstKeptEntryId.startsWith("rollover-summary-only-"));
+			assert.equal(prep.isSplitTurn, false);
+			assert.equal(prep.messagesToSummarize.length, 2);
+			// Fire session_compact before onComplete like Pi does
+			h.ctx.sessionManager.getBranch = () => [
+				{ type: "message", id: "b1", timestamp: "2026-12-31T00:00:00.000Z", message: { role: "assistant", content: [{ type: "text", text: "详细执行记录" }], stopReason: "stop" } },
+				{ type: "compaction", id: "c-final", timestamp: "2026-12-31T00:01:00.000Z", summary: "摘要全文", firstKeptEntryId: prep.firstKeptEntryId },
+			];
+			h.hooks.get("session_compact")({ compactionEntry: h.ctx.sessionManager.getBranch()[1], fromExtension: false, reason: "manual" }, h.ctx);
+			options.onComplete({ summary: "摘要全文" });
+		},
+	});
+	h.hooks.get("session_start")({}, h.ctx);
+	return h.command("on").then(() => {
+		h.end(failure(ROUND));
+		assert.deepEqual(order, ["compact", "rotate"], "summary completes before identity rotation");
+		assert.equal(h.sent.length, 1);
+		assert.equal(h.sent[0].content, "继续", "concise continuation prompt, no self-report");
+	});
+});
+
+test("context hook omits pre-compaction retained tail only for rollover summary-only compactions, keeping same-id manual compaction tail", async () => {
+	const h = await enabledHarness();
+	const oldMsg = { role: "assistant", content: [{ type: "text", text: "OLD_RETAINED_ASSISTANT" }], timestamp: 1_000, stopReason: "stop" };
+	const newMsg = { role: "assistant", content: [{ type: "text", text: "NEW_AFTER_COMPACTION_ASSISTANT" }], timestamp: 5_000, stopReason: "stop" };
+	const summaryMsg = { role: "compactionSummary", summary: "工作背景摘要", timestamp: 2_000 };
+
+	// 1. Rollover summary-only compaction (sentinel firstKeptEntryId): old retained tail dropped even if compact-model kept it.
+	h.ctx.sessionManager.getBranch = () => [{ type: "compaction", id: "c1", firstKeptEntryId: "rollover-summary-only-abc", timestamp: "1970-01-01T00:00:02.000Z", summary: "工作背景摘要" }];
+	const out1 = h.hooks.get("context")({ messages: [summaryMsg, oldMsg, newMsg] }, h.ctx).messages;
+	assert.deepEqual(out1.map(m => m.role), ["user", "assistant"]);
+	assert.ok(out1[0].content[0].text.includes("工作背景摘要"));
+	assert.equal(out1[1].content[0].text, "NEW_AFTER_COMPACTION_ASSISTANT");
+
+	// 2. Ordinary manual compaction on same session (normal firstKeptEntryId): wrapper cleaned, tail kept.
+	h.ctx.sessionManager.getBranch = () => [{ type: "compaction", id: "c2", firstKeptEntryId: "normal-keep-id", timestamp: "1970-01-01T00:00:02.000Z", summary: "工作背景摘要" }];
+	const out2 = h.hooks.get("context")({ messages: [summaryMsg, oldMsg, newMsg] }, h.ctx).messages;
+	assert.deepEqual(out2.map(m => m.role), ["user", "assistant", "assistant"]);
+	assert.equal(out2[1].content[0].text, "OLD_RETAINED_ASSISTANT");
+});
+
+test("legacy default continuePrompt in on-disk config is migrated to concise default, custom prompts kept", async () => {
+	const { loadConfig } = await jiti.import("../config.ts");
+	const dir = mkdtempSync(join(tmpdir(), "rollover-cfg-"));
+	try {
+		const file = join(dir, "session-rollover.config.json");
+		writeFileSync(file, JSON.stringify({ continuePrompt: "提示：此前本会话的全部消息与上下文均完整保留。请从中断处继续当前任务，不要重复已经完成的步骤，也不要重新开头。", globalEnabled: true }));
+		assert.equal(loadConfig(file).continuePrompt, "继续");
+		writeFileSync(file, JSON.stringify({ continuePrompt: "自定义接续提示" }));
+		assert.equal(loadConfig(file).continuePrompt, "自定义接续提示");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
 	}
 });

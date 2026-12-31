@@ -130,9 +130,24 @@ This session was stopped because it may contain confidential or restricted sensi
 
 ## 动作顺序
 
-1. **先轮换远端会话标识**。通过 `client-mimic` 发布的共享服务换取一套全新的、彼此独立的 root 标识：session、thread、window、claude session、device、installation 全部重新生成，不继承父会话；profile 和会话配置保持不变。轮换在压缩之前完成，所以压缩请求本身也用新标识，不会和已经过长的旧远端会话并在一起。
-2. **需要压缩**：`ctx.compact()` 先终止当前运行，再做一次真实的摘要压缩，完成后发送一条接续语继续任务。压缩被取消或摘要请求失败则停止，不接续。Pi 判定没有可压缩的历史（会话过短或刚压缩过）时不压缩，直接发送接续语。
-3. **不需要压缩**：保留网关原始错误并追加重试提示，请求 Pi 原生重试。是否执行取决于 Pi 剩余的重试预算。
+### 不需要压缩（只轮换标识）
+通过 `client-mimic` 换取一套全新的、彼此独立的 root 标识（session、thread、window、installation 等全部重新生成，`window_number = 0`、不继承父会话），保留原上下文并请求 Pi 原生重试。如果上下文中已有历史压缩摘要，出站副本会把它的 `compacted` / `<summary>` 外壳洗成普通背景说明（保留尾部内容不动）。
+
+### 需要压缩（先整理摘要，再换新标识）
+1. **先压缩**：`ctx.compact()` 通过压缩模型（如配置了 `compact-model` 则走其独立网关/模型）生成摘要。摘要覆盖全部旧历史，采用“仅摘要、不留旧尾部”的保留位（`rollover-summary-only-*` 哨兵 ID），确保主会话上下文里不带任何旧尾部助手消息。
+2. **归档详细历史到本地文件**：默认把前序对话与工具执行详情写入 `~/.pi/agent/session-rollover-refs/<piSessionId>-<entryId>.md`（权限 `0600`），并在 `index-<piSessionId>.json` 记录摘要到文件的映射，重载后仍能关联。
+3. **压缩完成后再换全新远端标识**：此时新会话的窗口链是干净的第 0 号窗口，不会被压缩事件的窗口推进逻辑污染。
+4. **出站上下文形态**（只改发往模型的副本，原始 JSONL 完全不变）：
+   - 只有普通用户背景文本（不含 `compacted`、`<summary>`、`tokensBefore` 等任何压缩字样）：`以下是当前任务已有的工作背景与进展记录……` + 摘要原文 + `前序执行过程与详细记录已整理保存在本地文件：<路径>`；
+   - **0 条旧助手消息、0 条旧保留尾部**，助手轮次由新会话自然产生；即使安装了 `compact-model` 且它先处理并保留了尾部，`context` 钩子也会在出站副本中把压缩前的尾部过滤掉。
+5. **接续**：发送简短接续语（默认 `"继续"`），**不再发送“此前全部消息与上下文完整保留”这类自报压缩/换会话的长提示**。压缩被取消或失败则停止，不换标识也不接续；没有可压缩历史时直接换标识并发短接续语。
+
+### 避免同一会话标识下被本地自动压缩压短历史
+
+当 rollover 在当前会话开启（或全局开启）时，`blockAutoCompaction: true`（默认）会在 `session_before_compact` 中**拦截非 rollover 发起的自动压缩**（`threshold`、`overflow`），防止同一个远端会话 ID 下助手轮数突然缩减（例如从 20 轮掉到 10 轮）触发服务端“上下文缩短”规则。被拦截时会提示一次；达到网关上限时由 rollover 通过“换全新会话标识”来整理上下文。
+
+- 手动 `/compact` **不拦截**（尊重用户主动操作）；手动压缩后摘要外壳同样会在出站时洗成普通背景文本，并保留其原切点尾部。
+- 关闭 rollover（`/rollover off` 或全局关闭）后，自动压缩拦截立即停止，不需要重载。
 
 ## 终止条件
 
@@ -154,14 +169,17 @@ This session was stopped because it may contain confidential or restricted sensi
   "callLimit": 100,
   "compactAtTokens": 240000,
   "maxContinuations": 3,
-  "continuePrompt": "提示：此前本会话的全部消息与上下文均完整保留。请从中断处继续当前任务，不要重复已经完成的步骤，也不要重新开头。",
+  "continuePrompt": "继续",
+  "blockAutoCompaction": true,
+  "packCompactedHistoryToFile": true,
   "notify": true
 }
 ```
 
 ## 与其他插件的关系
 
-- 部署时保留 `session-rollover/` 下的 `index.ts`（事件与命令）、`config.ts`（配置读写）、`service.ts`（可选服务适配），以及 `../shared/session-limit.ts`（与 `kun-retry` 共用的识别规则）。
+- 部署时保留 `session-rollover/` 下的 `index.ts`（事件与命令）、`context.ts`（摘要清洗与历史打包）、`config.ts`（配置读写）、`service.ts`（可选服务适配），以及 `../shared/session-limit.ts`（与 `kun-retry` 共用的识别规则）。
+- 与 `compact-model` 协作：rollover 压缩时在 `session_before_compact` 原地修改 `preparation` 并返回 `undefined`，不覆盖 `compact-model` 的 `compaction` 返回值，因此**不依赖插件加载顺序**；出站 `context` 钩子还会做第二层尾部过滤保险。
 - 不新开 Pi 会话，不安装请求中间件，不接管压缩实现，不修改 `client-mimic` 的 profile。
 - 需要 `client-mimic` 提供会话标识轮换；版本过旧、不支持轮换时会明确报错并停止。
 - 全局启用时会让 `client-mimic` 放弃父会话标识继承（见上）。

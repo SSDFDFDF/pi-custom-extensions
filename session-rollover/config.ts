@@ -12,8 +12,12 @@ interface RolloverConfig {
 	compactAtTokens: number;
 	/** 未收到有效回复期间最多接续几次；有效文本或工具调用会重置。 */
 	maxContinuations: number;
-	/** 压缩完成后发给模型的接续语。 */
+	/** 无法走原生重试时的兜底接续语（优先原生重试，不往历史里插消息）。 */
 	continuePrompt: string;
+	/** 是否拦截 Pi 在同一会话 ID 下触发的自动压缩，避免助手轮数骤降。 */
+	blockAutoCompaction: boolean;
+	/** 压缩后将前序详细历史打包为本地参考文件，出站只传摘要与文件路径。 */
+	packCompactedHistoryToFile: boolean;
 	/** 是否在 UI 上提示每一次轮换。 */
 	notify: boolean;
 }
@@ -23,8 +27,9 @@ export const DEFAULT_CONFIG: Readonly<RolloverConfig> = {
 	callLimit: 100,
 	compactAtTokens: 240_000,
 	maxContinuations: 3,
-	continuePrompt:
-		"提示：此前本会话的全部消息与上下文均完整保留。请从中断处继续当前任务，不要重复已经完成的步骤，也不要重新开头。",
+	continuePrompt: "继续",
+	blockAutoCompaction: true,
+	packCompactedHistoryToFile: true,
 	notify: true,
 };
 
@@ -65,6 +70,8 @@ export function saveGlobal(path: string, enabled: boolean): void {
 	}
 }
 
+const LEGACY_DEFAULT_CONTINUE_PROMPT = "提示：此前本会话的全部消息与上下文均完整保留。请从中断处继续当前任务，不要重复已经完成的步骤，也不要重新开头。";
+
 export function loadConfig(path: string): RolloverConfig {
 	try {
 		const raw = readRawConfig(path);
@@ -73,9 +80,11 @@ export function loadConfig(path: string): RolloverConfig {
 			callLimit: positiveInt(raw.callLimit, DEFAULT_CONFIG.callLimit),
 			compactAtTokens: positiveInt(raw.compactAtTokens, DEFAULT_CONFIG.compactAtTokens),
 			maxContinuations: positiveInt(raw.maxContinuations, DEFAULT_CONFIG.maxContinuations),
-			continuePrompt: typeof raw.continuePrompt === "string" && raw.continuePrompt.trim()
+			continuePrompt: typeof raw.continuePrompt === "string" && raw.continuePrompt.trim() && raw.continuePrompt.trim() !== LEGACY_DEFAULT_CONTINUE_PROMPT
 				? raw.continuePrompt
 				: DEFAULT_CONFIG.continuePrompt,
+			blockAutoCompaction: typeof raw.blockAutoCompaction === "boolean" ? raw.blockAutoCompaction : DEFAULT_CONFIG.blockAutoCompaction,
+			packCompactedHistoryToFile: typeof raw.packCompactedHistoryToFile === "boolean" ? raw.packCompactedHistoryToFile : DEFAULT_CONFIG.packCompactedHistoryToFile,
 			notify: typeof raw.notify === "boolean" ? raw.notify : DEFAULT_CONFIG.notify,
 		};
 	} catch {

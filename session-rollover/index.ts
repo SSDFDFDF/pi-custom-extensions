@@ -17,7 +17,16 @@ import {
 	type SessionLimitKind,
 	type SessionLimitToggle,
 } from "../shared/session-limit.ts";
+import { dirname, join } from "node:path";
+import { readFileSync, writeFileSync, mkdirSync, renameSync } from "node:fs";
+import { randomUUID } from "node:crypto";
 import { DEFAULT_CONFIG, loadConfig, resolveConfigPath, saveGlobal } from "./config.ts";
+import {
+	packCompactedHistoryToFile,
+	prepareSummaryOnlyCompaction,
+	isSummaryOnlyKeptId,
+	sanitizeSummaryMessages,
+} from "./context.ts";
 import { rotateRemoteIdentity } from "./service.ts";
 
 const COMMAND = "rollover";
@@ -65,6 +74,11 @@ interface SessionState {
 	stopReason?: string;
 	/** 压缩进行中；期间不再响应新的上限错误。 */
 	compacting: boolean;
+	/** 本次压缩是否以“仅摘要、不保留旧尾部”方式整理（在 onComplete 换 ID 后清标记）。 */
+	summaryOnlyCompaction: boolean;
+	/** 按 summary 文本关联的本地参考归档文件路径。 */
+	referenceFiles: Map<string, string>;
+	referencesLoaded: boolean;
 	/** 本轮的出站上下文脱敏；新的非扩展输入会清除该标志。 */
 	redactContext: boolean;
 	/** 仅在本次请求中排除认证头代码；清理后仍被拒绝则停止。 */
@@ -151,6 +165,9 @@ export default function sessionRollover(pi: ExtensionAPI): void {
 			// Crossing the off boundary invalidates callbacks holding the old state.
 			state = {
 				mode, calls: 0, continuations: 0, recoveryAttempts: 0, consecutiveRejections: 0, compacting: false,
+				summaryOnlyCompaction: false,
+				referenceFiles: new Map(previous?.referenceFiles ?? []),
+				referencesLoaded: previous?.referencesLoaded ?? false,
 				redactContext: previous?.redactContext ?? false,
 				excludeAuthHeaders: previous?.excludeAuthHeaders ?? false,
 				outboundContext: previous?.outboundContext,
@@ -234,22 +251,70 @@ export default function sessionRollover(pi: ExtensionAPI): void {
 		return retryResult(message, state);
 	}
 
+	function referenceIndexPath(ctx: ExtensionContext): string {
+		const dir = join(dirname(configPath), "session-rollover-refs");
+		const safe = ctx.sessionManager.getSessionId().replace(/[^A-Za-z0-9_-]/gu, "").slice(0, 40) || "session";
+		return join(dir, `index-${safe}.json`);
+	}
+
+	function ensureReferencesLoaded(ctx: ExtensionContext, state: SessionState): void {
+		if (state.referencesLoaded) return;
+		state.referencesLoaded = true;
+		try {
+			const raw = JSON.parse(readFileSync(referenceIndexPath(ctx), "utf8")) as Record<string, unknown>;
+			if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+				for (const [summary, file] of Object.entries(raw)) {
+					if (typeof file === "string") state.referenceFiles.set(summary, file);
+				}
+			}
+		} catch {
+			/* No persisted mapping yet. */
+		}
+	}
+
+	function saveReferenceMapping(ctx: ExtensionContext, state: SessionState): void {
+		try {
+			const path = referenceIndexPath(ctx);
+			mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+			const entries = [...state.referenceFiles.entries()].slice(-50);
+			const tmp = `${path}.${randomUUID()}.tmp`;
+			writeFileSync(tmp, JSON.stringify(Object.fromEntries(entries)), { encoding: "utf8", mode: 0o600 });
+			renameSync(tmp, path);
+		} catch {
+			/* Losing the sidecar only hides the file link; the file itself is still written. */
+		}
+	}
+
 	function compactAndContinue(ctx: ExtensionContext, state: SessionState, limit: CompactionLimit): void {
 		const manager = ctx.sessionManager;
 		function finish(error?: Error): void {
 			if (states.get(manager) !== state || !state.compacting) return;
 			state.compacting = false;
-			// A new user input resets the budget while compaction holds the guard.
-			// Refresh the footer/config, but never send a stale follow-up into that request.
+			// Refresh config/footer; never send a stale follow-up after fresh user input.
 			if (refresh(ctx) !== state || state.continuations === 0) return;
 			if (error && !NOTHING_TO_COMPACT.test(error.message)) {
+				state.summaryOnlyCompaction = false;
 				return reportStop(ctx, `压缩未完成（${error.message}）`);
 			}
+			// Rotate ONLY after compaction: the summary ran on the independent summarizer,
+			// and the fresh remote session starts cleanly (window #0, no parent link).
+			const rotation = rotateRemoteIdentity(manager);
+			if (!rotation.rotated) {
+				state.summaryOnlyCompaction = false;
+				return stop(ctx, `压缩已完成但无法更换远端会话标识：${rotation.reason}`);
+			}
+			state.calls = 0;
+			// Keep pendingRecovery bound to the limit that triggered compaction so an
+			// immediate repeat before any valid reply stops instead of re-compacting.
 			state.pendingRecovery = limit;
-			notify(ctx, error ? "没有可压缩的历史，将直接发送接续消息。" : "压缩完成，将发送接续消息。");
+			updateFooter(ctx, state);
+			notify(ctx, error
+				? "没有可压缩的历史，已更换全新远端标识并直接继续任务。"
+				: "上下文已整理，已更换全新远端会话标识；摘要与前序记录文件将作为背景发送并继续任务。");
 			pi.sendUserMessage(config.continuePrompt, { deliverAs: "followUp", expandPromptTemplates: false });
 		}
 
+		state.summaryOnlyCompaction = true;
 		ctx.compact({ onComplete: () => finish(), onError: finish });
 	}
 
@@ -271,6 +336,43 @@ export default function sessionRollover(pi: ExtensionAPI): void {
 		states.delete(ctx.sessionManager);
 	});
 
+	pi.on("session_before_compact", (event, ctx) => {
+		const state = states.get(ctx.sessionManager);
+		const enabled = !!state && state.mode !== "off";
+		// 1. Rollover-managed compaction: summarize ALL prior history and retain no old
+		// tail. Mutate preparation in place so compact-model / default compact both use it.
+		if (state?.compacting) {
+			state.summaryOnlyCompaction = true;
+			prepareSummaryOnlyCompaction(event.preparation as unknown as Record<string, unknown>);
+			return undefined;
+		}
+		// 2. Unmanaged automatic compaction (threshold / overflow) on the same session id
+		// would shrink assistant turns seen by the server. Block it when enabled; rollover
+		// handles context pressure by rotating to a fresh remote identity instead.
+		if (enabled) refresh(ctx);
+		if (enabled && config.blockAutoCompaction && (event.reason === "threshold" || event.reason === "overflow")) {
+			notify(ctx, "已阻止同一会话标识下的本地自动压缩（避免历史助手轮数被压短）；达到网关上限后将自动换标识整理上下文。");
+			return { cancel: true };
+		}
+		return undefined;
+	});
+
+	pi.on("session_compact", (event, ctx) => {
+		const state = states.get(ctx.sessionManager);
+		if (!state || state.mode === "off") return;
+		const entry = event.compactionEntry as { summary?: string; id?: string };
+		if (typeof entry?.summary !== "string" || !entry.id) return;
+		state.summaryOnlyCompaction = false;
+		ensureReferencesLoaded(ctx, state);
+		if (config.packCompactedHistoryToFile) {
+			const file = packCompactedHistoryToFile(ctx.sessionManager, dirname(configPath), entry.id);
+			if (file) {
+				state.referenceFiles.set(entry.summary, file);
+				saveReferenceMapping(ctx, state);
+			}
+		}
+	});
+
 	// A new user request starts a fresh continuation budget.
 	pi.on("input", (event, ctx) => {
 		if (event.source === "extension") return;
@@ -282,6 +384,7 @@ export default function sessionRollover(pi: ExtensionAPI): void {
 		state.outboundContext = undefined;
 		state.omitToolResultIds = new Set();
 		state.omitToolResults = false;
+		state.summaryOnlyCompaction = false;
 		clearRecoveryOutcome(state);
 		if (!state.continuations) return;
 		state.continuations = 0;
@@ -294,14 +397,33 @@ export default function sessionRollover(pi: ExtensionAPI): void {
 		const state = states.get(ctx.sessionManager);
 		if (!state || state.mode === "off") return undefined;
 		state.outboundContext = event.messages;
-		if (!state.redactContext) return undefined;
-		let messages = state.excludeAuthHeaders
-			? excludeAuthHeaderContext(event.messages).messages
-			: redactContextMessages(event.messages);
-		if (state.omitToolResults) {
-			const omitted = omitToolResultsForAttempt(messages, 1, state.omitToolResultIds);
-			state.omitToolResultIds = omitted.omittedIds;
-			messages = omitted.messages;
+		ensureReferencesLoaded(ctx, state);
+		// Only drop pre-compaction tail when the latest compaction was summary-only
+		// (managed by rollover on a fresh identity). Manual /compact on the same
+		// session keeps its tail; its summary wrapper is still sanitized.
+		let omitTail = false;
+		try {
+			const branch = ctx.sessionManager.getBranch?.() ?? [];
+			for (let i = branch.length - 1; i >= 0; i--) {
+				const entry = branch[i] as { type?: string; firstKeptEntryId?: unknown };
+				if (entry.type === "compaction") {
+					omitTail = isSummaryOnlyKeptId(entry.firstKeptEntryId);
+					break;
+				}
+			}
+		} catch {
+			/* Fall back to sanitizing wrapper only. */
+		}
+		let messages = sanitizeSummaryMessages(event.messages, state.referenceFiles, omitTail);
+		if (state.redactContext) {
+			messages = state.excludeAuthHeaders
+				? excludeAuthHeaderContext(messages).messages
+				: redactContextMessages(messages);
+			if (state.omitToolResults) {
+				const omitted = omitToolResultsForAttempt(messages, 1, state.omitToolResultIds);
+				state.omitToolResultIds = omitted.omittedIds;
+				messages = omitted.messages;
+			}
 		}
 		state.outboundContext = messages;
 		return messages === event.messages ? undefined : { messages };
@@ -402,17 +524,20 @@ export default function sessionRollover(pi: ExtensionAPI): void {
 			if (retry === "disabled") return stop(ctx, "Pi 原生重试已关闭或重试次数为零");
 		}
 
-		const rotation = rotateRemoteIdentity(manager);
-		if (!rotation.rotated) return stop(ctx, `无法更换远端会话标识：${rotation.reason}`, "error");
+		if (!shouldCompact) {
+			const rotation = rotateRemoteIdentity(manager);
+			if (!rotation.rotated) return stop(ctx, `无法更换远端会话标识：${rotation.reason}`, "error");
+			state.calls = 0;
+		}
 		state.continuations += 1;
 		state.recoveryAttempts += 1;
-		state.calls = 0;
 		state.compacting = shouldCompact;
 		updateFooter(ctx, state);
 		const detail = `${LIMIT_LABEL[limit]}；本次恢复第 ${state.recoveryAttempts}/${config.maxContinuations} 次，本请求累计 ${state.continuations} 次；切换前成功调用 ${callsBeforeRotation} 次，上下文 ${tokens ?? "未知"} tokens`;
 
 		if (shouldCompact) {
-			notify(ctx, `远端会话已更换（${detail}），先压缩上下文再继续。`);
+			// Compact first (summary-only), then rotate to the fresh remote identity.
+			notify(ctx, `命中 ${detail}：先整理摘要并打包前序记录，完成后更换全新远端会话标识继续。`);
 			return compactAndContinue(ctx, state, limit);
 		}
 
