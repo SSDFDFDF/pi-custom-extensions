@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { beforeEach, test } from "node:test";
 import { createJiti } from "jiti";
-import { AUTH_HEADER, AUTH_HEADER_MESSAGE, CALL, CONTEXT, CREDENTIAL, CREDENTIAL_MESSAGE, CREDENTIAL_ZH, EN_CALL, EN_CALL_MESSAGE, EN_CONTEXT, EN_CONTEXT_MESSAGE, EN_ROUND_TURNS, EN_ROUND_TURNS_MESSAGE, PROVIDER, ROUND, SESSION_STOPPED } from "./_errors.mjs";
+import { AUTH_HEADER, AUTH_HEADER_MESSAGE, CALL, CONTEXT, CREDENTIAL, CREDENTIAL_MESSAGE, CREDENTIAL_ZH, EN_CALL, EN_CALL_MESSAGE, EN_CALL_ACCOUNTING, EN_CALL_ACCOUNTING_MESSAGE, EN_CONTEXT, EN_CONTEXT_MESSAGE, EN_ROUND_TURNS, EN_ROUND_TURNS_MESSAGE, PROVIDER, ROUND, SENSITIVE_SESSION_STOPPED, SENSITIVE_SESSION_STOPPED_MESSAGE, SESSION_STOPPED } from "./_errors.mjs";
 
 const registry = Symbol.for("pi.client-mimic.rewrite-service-registry");
 let configPath;
@@ -182,6 +182,29 @@ test("recognize English session-limit bodies, including trailing kun-retry-nl te
 	]) assert.equal(shared.matchSessionLimit(gatewayError(message)), "context-limit", message);
 });
 
+test("100 API calls with accounting note is recognized without accepting retry instructions", async (t) => {
+	for (const error of [EN_CALL_ACCOUNTING, `Error: ${EN_CALL_ACCOUNTING}`, `${EN_CALL_ACCOUNTING}\n[kun-retry-nl] provider returned error`]) {
+		assert.equal(shared.matchSessionLimit(failure(error)), "call-limit");
+	}
+	assert.equal(shared.matchSessionLimit(gatewayError(EN_CALL_ACCOUNTING_MESSAGE.replaceAll(" ", "\n"))), "call-limit");
+	const nested = JSON.stringify({ error: { type: "invalid_request_error", message: EN_CALL_ACCOUNTING_MESSAGE } });
+	assert.equal(shared.matchSessionLimit(failure(`other API error (429): ${nested}`)), "call-limit");
+	for (const text of [
+		EN_CALL_ACCOUNTING_MESSAGE.replace("100 API", "1000 API"),
+		EN_CALL_ACCOUNTING_MESSAGE.replace("This session", "Your account"),
+		EN_CALL_ACCOUNTING_MESSAGE.replace("has reached", "has not reached"),
+		EN_CALL_ACCOUNTING_MESSAGE.replace("Start a new session to continue.", "Retry later."),
+		EN_CALL_ACCOUNTING_MESSAGE.replace("retries may count.", "retries may count. Retry later."),
+		EN_CALL_ACCOUNTING_MESSAGE.replace("Previously approved records are unaffected.", "You may retry later."),
+	]) assert.equal(shared.matchSessionLimit(gatewayError(text)), undefined, text);
+	const rotate = t.mock.fn(() => ({ rotated: true }));
+	const compact = t.mock.fn();
+	const h = await enabledHarness({ rotate, compact });
+	assert.ok(h.end(failure(EN_CALL_ACCOUNTING))?.message, "below thresholds: rotate + native retry");
+	assert.equal(rotate.mock.callCount(), 1);
+	assert.equal(compact.mock.callCount(), 0);
+});
+
 test("reject English non-session quotas, wrong numbers, missing instructions and retry alternatives", () => {
 	for (const message of [
 		"Your account has reached its limit of 100 API calls. Start a new session to continue.",
@@ -216,6 +239,17 @@ test("recognize 100 turns with Completed turns tail and session-stopped envelope
 
 	assert.equal(shared.matchSessionLimit(failure(SESSION_STOPPED)), "session-stopped");
 	assert.equal(shared.matchSessionLimit(failure(`${SESSION_STOPPED} [kun-retry-nl] provider returned error`)), "session-stopped");
+	assert.equal(shared.matchSessionLimit(failure(SENSITIVE_SESSION_STOPPED)), "session-stopped");
+	assert.equal(shared.matchSessionLimit(failure(`${SENSITIVE_SESSION_STOPPED} [kun-retry-nl] provider returned error`)), "session-stopped");
+	for (const text of [
+		SENSITIVE_SESSION_STOPPED_MESSAGE.replace("confidential or restricted sensitive information", "confidential data"),
+		SENSITIVE_SESSION_STOPPED_MESSAGE.replace("A failed session may affect your pass rate and concurrency tier. ", ""),
+	]) assert.equal(shared.matchSessionLimit(gatewayError(text)), "session-stopped", text);
+	for (const text of [
+		"This session was stopped because it may contain confidential information. You can retry later or start a new session.",
+		"This session was stopped due to a network timeout. Remove that material and start a new session.",
+		"This session was stopped because it may contain restricted confidential data. Wait 10 minutes, then start a new session.",
+	]) assert.equal(shared.matchSessionLimit(gatewayError(text)), undefined, text);
 	// Not confused with ordinary transient errors.
 	assert.equal(shared.matchSessionLimit(gatewayError("Session service temporarily stopped responding. Try again later.")), undefined);
 });
@@ -236,10 +270,97 @@ test("session-stopped rotates identity, enables redaction and requests one nativ
 	assert.equal(h.aborted.length, 0, "not aborted");
 	assert.equal(h.sent.length, 0, "no continuation follow-up");
 	assert.ok(result.message.errorMessage.includes("[session-rollover]"));
-	// Outbound context redaction is enabled so a lingering credential literal cannot re-trigger on the fresh session.
+	// The offending recent tool result itself is omitted on outbound copies, toolCallId intact.
 	const key = "sk-" + "Q1w2E3r4T5y6U7i8O9p0A1s2";
 	const out = await h.hooks.get("context")({ type: "context", messages: [{ role: "toolResult", toolCallId: "t1", content: [{ type: "text", text: `token ${key}` }] }] }, h.ctx);
-	assert.ok(out?.messages && !JSON.stringify(out.messages).includes(key), "outbound redaction active on fresh identity");
+	assert.ok(out?.messages && !JSON.stringify(out.messages).includes(key) && !JSON.stringify(out.messages).includes("token"), "triggering tool result omitted on fresh identity");
+	assert.equal(out.messages[0].toolCallId, "t1");
+});
+
+test("new confidential/restricted session stop progressively omits tool outputs across 3 attempts without touching history", async () => {
+	let rotations = 0;
+	const rotate = () => { rotations++; return { rotated: true }; };
+	const h = await enabledHarness({ rotate });
+	// Reproduce L14 / L16 / L18 style batches: user -> batch -> batch -> last parallel batch.
+	const makeBatch = (prefix, count) => [
+		{ role: "assistant", content: Array.from({ length: count }, (_, i) => ({ type: "toolCall", id: `${prefix}${i}`, name: "bash", arguments: { command: "cat evidence.json" } })), stopReason: "toolUse" },
+		...Array.from({ length: count }, (_, i) => ({ role: "toolResult", toolCallId: `${prefix}${i}`, toolName: "bash", content: [{ type: "text", text: `confidential binary dump ${prefix}${i} ${prefix === "c" ? "password: 123456" : ""}` }] })),
+	];
+	const history = [
+		{ role: "user", content: "do task" },
+		...makeBatch("a", 1),
+		...makeBatch("b", 1),
+		...makeBatch("c", 2),
+	];
+	const snapshot = structuredClone(history);
+	const render = () => {
+		const input = structuredClone(history);
+		return h.hooks.get("context")({ messages: input }, h.ctx)?.messages ?? input;
+	};
+
+	const runAttempt = (expectedOmittedIds, notOmittedIds) => {
+		assert.ok(h.end(failure(SENSITIVE_SESSION_STOPPED))?.message);
+		const out = render();
+		for (const id of expectedOmittedIds) {
+			const tr = out.find(m => m.toolCallId === id);
+			assert.ok(tr, `pairing kept for ${id}`);
+			assert.ok(JSON.stringify(tr.content).includes("请勿原样重新读取"), `placeholder on ${id}`);
+			assert.ok(!JSON.stringify(tr.content).includes("binary dump"), `original content omitted on ${id}`);
+		}
+		for (const id of notOmittedIds) {
+			const tr = out.find(m => m.toolCallId === id);
+			assert.ok(JSON.stringify(tr.content).includes("binary dump"), `${id} still present`);
+		}
+		assert.deepEqual(history, snapshot, "in-memory history untouched");
+	};
+
+	// Attempt 1: only last batch (c0, c1); earlier a0, b0 still available.
+	runAttempt(["c0", "c1"], ["a0", "b0"]);
+	// Attempt 2: last 4 batches -> all a0, b0, c0, c1 now omitted.
+	runAttempt(["c0", "c1", "a0", "b0"], []);
+	// Attempt 3: still all omitted, credentials redacted.
+	runAttempt(["c0", "c1", "a0", "b0"], []);
+	assert.equal(h.aborted.length, 0);
+
+	const fourth = failure(SENSITIVE_SESSION_STOPPED);
+	assert.equal(h.end(fourth), undefined, "fourth failure after three attempts stops");
+	assert.equal(fourth.errorMessage, SENSITIVE_SESSION_STOPPED, "untouched error, no nl hint");
+	assert.equal(h.aborted.length, 1);
+	assert.equal(rotations, 3, "rotated before each of the three attempts");
+	assert.equal(h.sent.length, 0, "no compaction follow-up");
+
+	// Fresh input resets omission and budget: new tool results reach the model again.
+	h.hooks.get("input")({ source: "interactive" }, h.ctx);
+	assert.deepEqual(render(), history, "no omission left after fresh user input");
+	assert.ok(h.end(failure(SENSITIVE_SESSION_STOPPED))?.message);
+	assert.equal(rotations, 4);
+});
+
+test("omitToolResultsForAttempt handles non-contiguous batches separated by text replies and attempt 3 scope", () => {
+	const messages = [
+		{ role: "user", content: "q" },
+		{ role: "toolResult", toolCallId: "old", content: "old output" },
+		{ role: "assistant", content: "interim text", stopReason: "stop" },
+		{ role: "user", content: "next" },
+		{ role: "toolResult", toolCallId: "t1", content: "one" },
+		{ role: "toolResult", toolCallId: "t2", content: "two" },
+		{ role: "toolResult", toolCallId: "t3", content: "three" },
+	];
+	const a1 = shared.omitToolResultsForAttempt(messages, 1, new Set());
+	assert.deepEqual([...a1.omittedIds].map(k => k.slice(5)).sort(), ["t1", "t2", "t3"], "all three contiguous parallel tool results in last batch");
+	assert.equal(a1.messages[2].content, "interim text");
+	assert.ok(a1.messages[5].content !== "two");
+	// Attempt 1 excludes last batch only; older pre-last-user batch untouched until attempt 3.
+	const mixed = [
+		{ role: "user", content: "q" },
+		{ role: "toolResult", toolCallId: "cur0", content: "cur" },
+		{ role: "assistant", content: "text", stopReason: "stop" },
+		{ role: "toolResult", toolCallId: "cur1", content: "later cur" },
+	];
+	const onlyLast = shared.omitToolResultsForAttempt(mixed, 1, new Set());
+	assert.deepEqual([...onlyLast.omittedIds], ["call:cur1"]);
+	const attempt3 = shared.omitToolResultsForAttempt(mixed, 3, new Set());
+	assert.deepEqual([...attempt3.omittedIds].sort(), ["call:cur0", "call:cur1"], "attempt >=3 omits every tool result in current user turn");
 });
 
 test("a trailing retry hint still leaves the first complete body readable", () => {
@@ -342,6 +463,30 @@ test("auth header recovery coordination clears on success, off and shutdown", as
 		if (action === "off") await h.command("off");
 		if (action === "shutdown") h.hooks.get("session_shutdown")({}, h.ctx);
 		assert.equal(shared.isAuthHeaderRecovery(h.ctx.sessionManager), false, action);
+	}
+});
+
+test("completed auth cleanup does not contaminate later ordinary recovery chains", async () => {
+	const h = await enabledHarness();
+	h.hooks.get("context")({ messages: [{ role: "user", content: "Authorization: Bearer ..." }] }, h.ctx);
+	assert.ok(h.end(failure(AUTH_HEADER))?.message);
+	h.end({ role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: "t1", name: "read", arguments: {} }] });
+	assert.equal(shared.isAuthHeaderRecovery(h.ctx.sessionManager), false);
+	assert.ok(h.end(failure(CALL))?.message);
+	assert.ok(h.end(failure(CALL))?.message, "ordinary second retry not mistaken for auth cleanup failure");
+	assert.equal(h.aborted.length, 0);
+	await h.command("status");
+	assert.match(h.notices.at(-1).text, /累计接续 3 次.*已接续 2\/3.*连续被拒 1 次/);
+});
+
+test("auth cleanup with an empty or thinking-only response stops without resubmitting", async () => {
+	for (const content of [[], [{ type: "text", text: " " }], [{ type: "thinking", thinking: "..." }]]) {
+		const h = await enabledHarness();
+		h.hooks.get("context")({ messages: [{ role: "user", content: "Authorization: Bearer ..." }] }, h.ctx);
+		assert.ok(h.end(failure(AUTH_HEADER))?.message);
+		h.end({ role: "assistant", stopReason: "stop", content });
+		assert.equal(h.aborted.length, 1);
+		assert.match(h.notices.at(-1).text, /未收到有效回复/);
 	}
 });
 
@@ -1016,22 +1161,40 @@ test("an unanswered round-limit follow-up cannot trigger a second compaction", a
 	assert.doesNotMatch(h.notices.at(-1).text, /停止原因/);
 });
 
-test("usable assistant progress clears rejections but not the per-request cap", async () => {
+test("usable assistant progress resets recovery budget but preserves cumulative statistics", async () => {
 	const h = await enabledHarness({ compact: options => options.onComplete({ summary: "ok" }) });
 	h.end(failure(CREDENTIAL));
 	h.end(failure(EN_ROUND_TURNS));
 	await h.command("status");
-	assert.match(h.notices.at(-1).text, /已接续 2\/3.*连续被拒 1 次/);
+	assert.match(h.notices.at(-1).text, /累计接续 2 次.*已接续 2\/3.*连续被拒 1 次/);
 	h.end({ role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: "t1", name: "read", arguments: {} }] });
+	assert.equal(h.statuses.at(-1).text, "↻S 0/3 0/100");
 	h.end(failure(EN_ROUND_TURNS));
-	assert.equal(h.sent.length, 2, "a tool call is real progress even within one user request");
+	assert.equal(h.sent.length, 2, "tool call resets recovery even within one user request");
 	h.end({ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "done" }] });
-	h.end(failure(EN_ROUND_TURNS));
-	assert.equal(h.aborted.length, 1);
-	assert.match(h.notices.at(-1).text, /预算已用尽.*3\/3.*100 轮上限/);
-	assert.doesNotMatch(h.notices.at(-1).text, /已连续|再次触发/);
+	h.end(failure(CONTEXT));
+	assert.equal(h.sent.length, 3, "250K limit still compacts after three cumulative recoveries");
+	assert.equal(h.aborted.length, 0);
 	await h.command("status");
-	assert.match(h.notices.at(-1).text, /已接续 3\/3.*连续被拒 0 次/);
+	assert.match(h.notices.at(-1).text, /累计接续 4 次.*已接续 1\/3.*连续被拒 0 次/);
+});
+
+test("long tasks can recover from repeated session limits when each recovery makes progress", async (t) => {
+	for (const error of [CALL, EN_CALL_ACCOUNTING, CONTEXT, ROUND, SESSION_STOPPED, CREDENTIAL]) {
+		const rotate = t.mock.fn(() => ({ rotated: true }));
+		const compact = t.mock.fn(options => options.onComplete({ summary: "ok" }));
+		const h = await enabledHarness({ rotate, compact });
+		for (let i = 0; i < 6; i++) {
+			h.end(failure(error));
+			h.end({ role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: `t${i}`, name: "read", arguments: {} }] });
+		}
+		assert.equal(h.aborted.length, 0, error);
+		await h.command("status");
+		assert.match(h.notices.at(-1).text, /累计接续 6 次.*已接续 0\/3.*连续被拒 0 次/);
+		assert.doesNotMatch(h.notices.at(-1).text, /停止原因/);
+		assert.equal(rotate.mock.callCount(), error === CREDENTIAL ? 0 : 6);
+		assert.equal(compact.mock.callCount(), [CONTEXT, ROUND].includes(error) ? 6 : 0);
+	}
 });
 
 test("user cancellation and an in-flight compaction are ignored", async () => {

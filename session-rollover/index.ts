@@ -6,8 +6,10 @@
 import type { ExtensionAPI, ExtensionContext, MessageEndEvent } from "@earendil-works/pi-coding-agent";
 import {
 	excludeAuthHeaderContext,
+	isAuthHeaderRecovery,
 	markSessionLimit,
 	matchSessionLimit,
+	omitToolResultsForAttempt,
 	redactContextMessages,
 	setAuthHeaderRecovery,
 	SESSION_LIMIT_TOGGLE,
@@ -53,8 +55,10 @@ interface SessionState {
 	mode: SessionMode;
 	/** 当前远端标识下成功的对话调用数；轮换后清零。 */
 	calls: number;
-	/** 本次用户请求累计消耗的接续预算，和连续被拒次数分开。 */
+	/** 本次用户请求累计接续次数，仅统计，不作为停止条件。 */
 	continuations: number;
+	/** 自上次有效回复以来使用的恢复次数；成功接续后清零。 */
+	recoveryAttempts: number;
 	/** 已请求原生重试，或已因指定上限发出压缩后的接续语。 */
 	pendingRecovery?: "retry" | CompactionLimit;
 	consecutiveRejections: number;
@@ -67,6 +71,9 @@ interface SessionState {
 	excludeAuthHeaders: boolean;
 	/** 最近一次 context 钩子可见的出站上下文，用于确认可清理的来源。 */
 	outboundContext?: unknown[];
+	/** 会话因敏感资料封停后，在当前用户请求内持续从出站副本排除的 toolResult。 */
+	omitToolResultIds: Set<string>;
+	omitToolResults: boolean;
 	/** 上次成功显示的页脚，避免每轮重复刷新。 */
 	footer?: string;
 }
@@ -97,6 +104,7 @@ function nativeRetryStatus(pi: ExtensionAPI): "enabled" | "disabled" | "unreadab
 
 function clearRecoveryOutcome(state: SessionState): void {
 	state.pendingRecovery = undefined;
+	state.recoveryAttempts = 0;
 	state.consecutiveRejections = 0;
 	state.stopReason = undefined;
 }
@@ -118,7 +126,7 @@ export default function sessionRollover(pi: ExtensionAPI): void {
 		if (!ctx.hasUI) return;
 		const scope = state.mode === "global" ? "G" : "S";
 		const footer = state.mode === "off" ? undefined
-			: `↻${scope} ${state.continuations}/${config.maxContinuations} ${state.calls}/${config.callLimit}${state.compacting ? " 压缩中" : ""}`;
+			: `↻${scope} ${state.recoveryAttempts}/${config.maxContinuations} ${state.calls}/${config.callLimit}${state.compacting ? " 压缩中" : ""}`;
 		if (footer === state.footer) return;
 		try {
 			ctx.ui.setStatus(COMMAND, footer);
@@ -142,10 +150,12 @@ export default function sessionRollover(pi: ExtensionAPI): void {
 		} else {
 			// Crossing the off boundary invalidates callbacks holding the old state.
 			state = {
-				mode, calls: 0, continuations: 0, consecutiveRejections: 0, compacting: false,
+				mode, calls: 0, continuations: 0, recoveryAttempts: 0, consecutiveRejections: 0, compacting: false,
 				redactContext: previous?.redactContext ?? false,
 				excludeAuthHeaders: previous?.excludeAuthHeaders ?? false,
 				outboundContext: previous?.outboundContext,
+				omitToolResultIds: new Set(previous?.omitToolResultIds ?? []),
+				omitToolResults: previous?.omitToolResults ?? false,
 				footer: previous?.footer,
 			};
 			states.set(manager, state);
@@ -195,9 +205,10 @@ export default function sessionRollover(pi: ExtensionAPI): void {
 			return stop(ctx, "触发密钥/凭据拦截且 Pi 原生重试已关闭或次数为零，脱敏仅在本轮有效");
 		}
 		state.continuations += 1;
+		state.recoveryAttempts += 1;
 		updateFooter(ctx, state);
 		const result = retryResult(message, state);
-		notify(ctx, `触发密钥/凭据拦截，不更换会话标识，将在本次原生重试中对上下文脱敏（第 ${state.continuations}/${config.maxContinuations} 次）；请同步修改源文件或测试中的类密钥字面量。`);
+		notify(ctx, `触发密钥/凭据拦截，不更换会话标识，将在本次原生重试中对上下文脱敏（本次恢复第 ${state.recoveryAttempts}/${config.maxContinuations} 次）；请同步修改源文件或测试中的类密钥字面量。`);
 		return result;
 	}
 
@@ -217,8 +228,9 @@ export default function sessionRollover(pi: ExtensionAPI): void {
 		setAuthHeaderRecovery(ctx.sessionManager, true);
 		state.redactContext = true;
 		state.continuations += 1;
+		state.recoveryAttempts += 1;
 		updateFooter(ctx, state);
-		notify(ctx, `已找到 ${cleaned.exclusions} 处认证头代码，将从出站副本中整段排除后请求一次原生重试；不更换标识、不切模型、不压缩（第 ${state.continuations}/${config.maxContinuations} 次）。`);
+		notify(ctx, `已找到 ${cleaned.exclusions} 处认证头代码，将从出站副本中整段排除后请求一次原生重试；不更换标识、不切模型、不压缩（本次恢复第 ${state.recoveryAttempts}/${config.maxContinuations} 次）。`);
 		return retryResult(message, state);
 	}
 
@@ -268,6 +280,8 @@ export default function sessionRollover(pi: ExtensionAPI): void {
 		state.excludeAuthHeaders = false;
 		setAuthHeaderRecovery(ctx.sessionManager, false);
 		state.outboundContext = undefined;
+		state.omitToolResultIds = new Set();
+		state.omitToolResults = false;
 		clearRecoveryOutcome(state);
 		if (!state.continuations) return;
 		state.continuations = 0;
@@ -281,9 +295,14 @@ export default function sessionRollover(pi: ExtensionAPI): void {
 		if (!state || state.mode === "off") return undefined;
 		state.outboundContext = event.messages;
 		if (!state.redactContext) return undefined;
-		const messages = state.excludeAuthHeaders
+		let messages = state.excludeAuthHeaders
 			? excludeAuthHeaderContext(event.messages).messages
 			: redactContextMessages(event.messages);
+		if (state.omitToolResults) {
+			const omitted = omitToolResultsForAttempt(messages, 1, state.omitToolResultIds);
+			state.omitToolResultIds = omitted.omittedIds;
+			messages = omitted.messages;
+		}
 		state.outboundContext = messages;
 		return messages === event.messages ? undefined : { messages };
 	});
@@ -314,12 +333,17 @@ export default function sessionRollover(pi: ExtensionAPI): void {
 			if (message.content?.some(block => block.type === "toolCall" || (block.type === "text" && block.text.trim()))) {
 				clearRecoveryOutcome(state);
 				setAuthHeaderRecovery(manager, false);
+				updateFooter(ctx, state);
+			} else if (isAuthHeaderRecovery(manager)) {
+				state.pendingRecovery = undefined;
+				state.consecutiveRejections += 1;
+				return stop(ctx, "排除认证头代码后未收到有效回复，请手动检查相关文件或片段");
 			}
 			return undefined;
 		}
 		// One cleanup attempt only: a changed rejection type must not send the
 		// same blocked task into identity rotation, compaction or another retry.
-		if (state.excludeAuthHeaders && state.pendingRecovery === "retry" && message.stopReason === "error") {
+		if (isAuthHeaderRecovery(manager) && state.pendingRecovery === "retry" && message.stopReason === "error") {
 			state.pendingRecovery = undefined;
 			state.consecutiveRejections += 1;
 			return stop(ctx, "排除认证头代码后仍被网关拒绝，请手动排除相关文件或片段");
@@ -334,29 +358,36 @@ export default function sessionRollover(pi: ExtensionAPI): void {
 		if (pending === limit) {
 			return stop(ctx, `接续后未收到有效回复，再次触发 ${LIMIT_LABEL[limit]}，请按网关提示新开会话`);
 		}
-		if (state.continuations >= config.maxContinuations) {
-			return stop(ctx, `本次请求的接续预算已用尽（${state.continuations}/${config.maxContinuations}），当前错误：${LIMIT_LABEL[limit]}`);
+		if (state.recoveryAttempts >= config.maxContinuations) {
+			return stop(ctx, `本次恢复的接续预算已用尽（${state.recoveryAttempts}/${config.maxContinuations}），期间未收到有效回复，当前错误：${LIMIT_LABEL[limit]}`);
 		}
 
 		if (limit === "auth-header-block") return handleAuthHeaderBlock(ctx, state, message);
 		if (limit === "credential-block") return handleCredentialBlock(ctx, state, message);
 
 		if (limit === "session-stopped") {
-			// The remote session id itself was stopped by the gateway (often after
-			// repeated credential blocks). Rotating the remote identity gives it a
-			// fresh session; redacting outbound context prevents a lingering literal
-			// from immediately re-triggering. No compaction: keep context intact.
+			// The remote session itself is stopped. Do NOT resend unchanged tool outputs:
+			// rotate identity, progressively omit recent toolResult batches on outbound
+			// copies, apply credential redaction, and tell the model not to re-read them.
 			const retry = nativeRetryStatus(pi);
-			state.redactContext = true;
 			if (retry !== "enabled") {
-				return stop(ctx, retry === "unreadable" ? "无法读取 Pi 原生重试设置" : "会话被网关停止，且 Pi 原生重试已关闭或次数为零（已开启出站脱敏）", "error");
+				state.redactContext = true;
+				state.omitToolResults = true;
+				return stop(ctx, retry === "unreadable" ? "无法读取 Pi 原生重试设置" : "会话被网关停止，且 Pi 原生重试已关闭或次数为零（已开启出站清理）", "error");
 			}
 			const rotation = rotateRemoteIdentity(manager);
 			if (!rotation.rotated) return stop(ctx, `会话被网关停止且无法更换远端会话标识：${rotation.reason}`, "error");
+			const attempt = state.recoveryAttempts + 1;
+			// Compute exclusions against the last clean (pre-omission) context snapshot.
+			const omitted = omitToolResultsForAttempt(state.outboundContext ?? [], attempt, state.omitToolResultIds);
+			state.omitToolResultIds = omitted.omittedIds;
+			state.omitToolResults = true;
+			state.redactContext = true;
 			state.continuations += 1;
+			state.recoveryAttempts = attempt;
 			state.calls = 0;
 			updateFooter(ctx, state);
-			notify(ctx, `远端会话已被网关停止，已更换新的远端会话标识并开启出站上下文脱敏，请求 Pi 原生重试（第 ${state.continuations}/${config.maxContinuations} 次）。`);
+			notify(ctx, `远端会话已被网关停止：已换新远端标识，在出站副本中累计排除 ${omitted.omittedTotal} 条近期工具输出并做脱敏（占位提示勿原样重读，原始历史不变），请求 Pi 原生重试（本次恢复第 ${attempt}/${config.maxContinuations} 次）。`);
 			return retryResult(message, state);
 		}
 
@@ -374,10 +405,11 @@ export default function sessionRollover(pi: ExtensionAPI): void {
 		const rotation = rotateRemoteIdentity(manager);
 		if (!rotation.rotated) return stop(ctx, `无法更换远端会话标识：${rotation.reason}`, "error");
 		state.continuations += 1;
+		state.recoveryAttempts += 1;
 		state.calls = 0;
 		state.compacting = shouldCompact;
 		updateFooter(ctx, state);
-		const detail = `${LIMIT_LABEL[limit]}；第 ${state.continuations} 次；切换前成功调用 ${callsBeforeRotation} 次，上下文 ${tokens ?? "未知"} tokens`;
+		const detail = `${LIMIT_LABEL[limit]}；本次恢复第 ${state.recoveryAttempts}/${config.maxContinuations} 次，本请求累计 ${state.continuations} 次；切换前成功调用 ${callsBeforeRotation} 次，上下文 ${tokens ?? "未知"} tokens`;
 
 		if (shouldCompact) {
 			notify(ctx, `远端会话已更换（${detail}），先压缩上下文再继续。`);
@@ -429,7 +461,7 @@ export default function sessionRollover(pi: ExtensionAPI): void {
 			ctx.ui.notify(
 				[
 					`session-rollover: ${status}`,
-					`本轮已接续 ${state.continuations}/${config.maxContinuations} 次；接续后连续被拒 ${state.consecutiveRejections} 次`,
+					`本次请求累计接续 ${state.continuations} 次；当前恢复已接续 ${state.recoveryAttempts}/${config.maxContinuations} 次；接续后连续被拒 ${state.consecutiveRejections} 次`,
 					`当前标识成功调用 ${state.calls}/${config.callLimit} 次`,
 					`当前上下文 ${tokens ?? "未知"} tokens，压缩阈值 ${config.compactAtTokens}`,
 					...(state.stopReason ? [`停止原因：${state.stopReason}`] : []),

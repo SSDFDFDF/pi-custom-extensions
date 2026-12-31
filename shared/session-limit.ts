@@ -65,16 +65,19 @@ const EN_CALL_LIMIT_MESSAGE = "This session has reached its limit of 100 API cal
 // account is unaffected.", "Completed turns will still count..."). Tails offering a
 // retry branch (retry / try again / 稍后重试) are still rejected.
 const EN_TAIL_FORBIDDEN = /\bretry\b|\btry\s+again\b|\bwait\b|稍后|重试/iu;
+// Gateway accounting explanation, not an instruction to retry. Strip only this
+// known sentence between the limit clause and the new-session instruction.
+const EN_CALL_ACCOUNTING_NOTE = /\s+Calls carry over across days and retries may count\.(?=\s+(?:please\s+|directly\s+)*(?:start|open|create)\b)/iu;
 
 function matchEnglishLimit(text: string): SessionLimitKind | undefined {
-	const raw = text.trim().replace(/\s+/gu, " ");
+	const raw = text.trim().replace(/\s+/gu, " ").replace(EN_CALL_ACCOUNTING_NOTE, "");
 	const instruction = new RegExp(String.raw`^(.+?)[.,;:!]?\s+(${EN_NEW_SESSION})(?=$|[\s.,;:!])\s*[.,;:!]?\s*(.*)$`, "iu").exec(raw);
 	if (!instruction) return;
 	const reason = instruction[1];
 	const tail = (instruction[3] ?? "").trim().replace(/[。！!]+$/u, "");
 	if (tail.length > 240 || EN_TAIL_FORBIDDEN.test(tail)) return;
 	if (EN_ROUND_LIMIT.test(reason)) return "round-limit";
-	if (EN_CALL_PATTERN.test(reason)) return text.trim() === EN_CALL_LIMIT_MESSAGE ? "call-limit" : "manual-limit";
+	if (EN_CALL_PATTERN.test(reason)) return raw === EN_CALL_LIMIT_MESSAGE ? "call-limit" : "manual-limit";
 	if (EN_CONTEXT_PATTERN.test(reason)) return "context-limit";
 }
 
@@ -292,6 +295,65 @@ export function excludeAuthHeaderContext<T>(messages: T[]): { messages: T[]; exc
 	return transformContextMessages(messages, true);
 }
 
+/** Placeholder written into omitted toolResult copies; toolCallId pairing is kept. */
+export const OMITTED_TOOL_OUTPUT_NOTE = "【该工具输出已因触发网关敏感资料限制从出站上下文中省略。请勿原样重新读取或 cat 相同原文；请改用只含统计、文件名或概括结果的命令，或先继续其他工作。】";
+
+function toolResultKey(msg: Record<string, unknown>, index: number): string {
+	return typeof msg.toolCallId === "string" && msg.toolCallId ? `call:${msg.toolCallId}` : `pos:${String(msg.timestamp ?? index)}`;
+}
+
+/**
+ * Progressively omit toolResult batches from outbound copies for a stopped session:
+ *   attempt 1: last contiguous batch of toolResults (one parallel tool-call turn);
+ *   attempt 2: last 4 batches;
+ *   attempt 3+: every toolResult in the current user turn.
+ * Already omitted ids stay omitted for the rest of the user turn.
+ */
+export function omitToolResultsForAttempt<T>(
+	messages: T[],
+	attempt: number,
+	already: ReadonlySet<string>,
+): { messages: T[]; omittedIds: Set<string>; newlyOmitted: number; omittedTotal: number } {
+	const batches: number[][] = [];
+	let lastUser = -1;
+	for (let i = 0; i < messages.length; i++) {
+		const msg = messages[i] as Record<string, unknown> | null | undefined;
+		if (!msg || typeof msg !== "object") continue;
+		if (msg.role === "user") lastUser = i;
+		if (msg.role !== "toolResult") continue;
+		const prev = batches.at(-1);
+		if (prev && prev.at(-1) === i - 1) prev.push(i);
+		else batches.push([i]);
+	}
+	const target = new Set<string>();
+	const addBatch = (indices: number[]) => { for (const i of indices) target.add(toolResultKey(messages[i] as Record<string, unknown>, i)); };
+	if (attempt >= 3) {
+		for (let i = lastUser + 1; i < messages.length; i++) {
+			const msg = messages[i] as Record<string, unknown> | null | undefined;
+			if (msg?.role === "toolResult") target.add(toolResultKey(msg, i));
+		}
+	} else {
+		const count = attempt <= 1 ? 1 : 4;
+		for (const batch of batches.slice(-count)) addBatch(batch);
+	}
+	const omittedIds = new Set<string>(already);
+	let changed = false, newlyOmitted = 0;
+	const next = messages.map((item, index) => {
+		if (!item || typeof item !== "object") return item;
+		const msg = item as Record<string, unknown>;
+		if (msg.role !== "toolResult") return item;
+		const key = toolResultKey(msg, index);
+		if (target.has(key) && !already.has(key)) newlyOmitted++;
+		if (!already.has(key) && !target.has(key)) return item;
+		omittedIds.add(key);
+		const content = typeof msg.content === "string" ? OMITTED_TOOL_OUTPUT_NOTE : [{ type: "text", text: OMITTED_TOOL_OUTPUT_NOTE }];
+		if (Array.isArray(msg.content) && msg.content.length === 1 && (msg.content[0] as { text?: unknown })?.text === OMITTED_TOOL_OUTPUT_NOTE) return item;
+		changed = true;
+		return { ...msg, content } as T;
+	});
+	return { messages: changed ? next : messages, omittedIds, newlyOmitted, omittedTotal: omittedIds.size };
+}
+
 // Gateway pre-forward credential blocks: reject unambiguous non-key errors
 // (auth service overload, bad provider API key, deleted group) by requiring
 // explicit credential-content wording plus redact-or-new-session instruction.
@@ -341,15 +403,23 @@ function isCredentialBlock(text: string): boolean {
  * ignored, and a body-less message never matches: the markers plus the exact
  * limit clause are what keep an arbitrary error from rotating an identity.
  */
-// Gateway session-level shutdown: stronger than a single-request credential
-// block, instructs starting a new session (the remote session id itself is stopped).
+// Gateway session-level shutdown: the remote session id itself is stopped and must not
+// be retried in place. Recovery rotates to a new remote session, redacts outbound context
+// and uses native retry within the normal recovery budget (default 3 attempts).
 function isSessionStopped(text: string): boolean {
 	const s = text.trim().replace(/\s+/gu, " ");
-	const re = new RegExp(
-		String.raw`^${EN_SUBJECT}\s+was\s+(?:stopped|terminated|closed|halted)\s+because\s+(?:it\s+)?may\s+contain\s+(?:a\s+)?(?:key|token|api[\s-]+key|credential|sign-in\s+credential)[^.]{0,60}\.\s*(?:please\s+)?(?:remove|redact)\b[^.]{0,60}\bstart\s+(?:a\s+)?new\s+session\.?(?:\s+your\s+account\s+is\s+unaffected\.)?$`,
+	const match = new RegExp(
+		String.raw`^${EN_SUBJECT}\s+was\s+(?:stopped|terminated|closed|halted)\s+because\s+(?:it\s+)?may\s+contain\s+([^.]{1,160})((?:\.\s+[^.]{1,240})*)\.\s*(?:please\s+)?(?:remove|redact)\b([^.\n]{0,100})\bstart\s+(?:a\s+)?new\s+session(?:\s+to\s+continue)?\.?(.*)$`,
 		"iu",
-	);
-	return re.test(s);
+	).exec(s);
+	if (!match) return false;
+	const subject = match[1].trim();
+	const between = `${match[2] ?? ""} ${match[3] ?? ""}`;
+	const tail = (match[4] ?? "").trim().replace(/[。！!]+$/u, "");
+	if (EN_TAIL_FORBIDDEN.test(between) || tail.length > 240 || EN_TAIL_FORBIDDEN.test(tail)) return false;
+	if (/\bconfidential\b|\brestricted\b|\bsensitive\s+information\b|\bsensitive\s+content\b/iu.test(subject)) return true;
+	const items = subject.replace(/^(?:an?|some)\s+/iu, "").split(/\s*(?:,|\bor\b)\s*/iu).map(item => item.replace(/^an?\s+/iu, "").trim());
+	return items.every(item => /^(?:keys?|tokens?|api[\s-]+keys?|credentials?|sign-in\s+credentials?)$/iu.test(item));
 }
 
 export function matchSessionLimit(message: {

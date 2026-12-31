@@ -5,7 +5,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { createJiti } from "jiti";
 import { assistant, bounded, deferred, model, offlineSdk } from "../../stream-tail-guard/test/_runtime.mjs";
-import { AUTH_HEADER, CALL, CONTEXT, CREDENTIAL, EN_CALL, EN_CONTEXT, EN_ROUND_TURNS, PROVIDER, ROUND, SESSION_STOPPED } from "./_errors.mjs";
+import { AUTH_HEADER, CALL, CONTEXT, CREDENTIAL, EN_CALL, EN_CALL_ACCOUNTING, EN_CONTEXT, EN_ROUND_TURNS, PROVIDER, ROUND, SENSITIVE_SESSION_STOPPED, SESSION_STOPPED } from "./_errors.mjs";
 
 const { canAbortRequest } = await createJiti(import.meta.url).import("../../shared/request-control.ts");
 const root = fileURLToPath(new URL("../../", import.meta.url));
@@ -23,10 +23,10 @@ async function until(predicate, label, ms = 3_000) {
 // Real SDK session, loader (Jiti module isolation included), hooks, commands, native
 // retry, compaction and shutdown. Only streamSimple is synthetic; offlineSdk blocks
 // fetch, HTTP, TCP and TLS and points HOME/agent dir at a temporary directory.
-async function open(t, sdk, plugins, { eventBus, sameId, holdSummary, retry } = {}) {
+async function open(t, sdk, plugins, { eventBus, sameId, holdSummary, retry, progressTools = false } = {}) {
 	const agentDir = process.env.PI_CODING_AGENT_DIR;
 	const cwd = process.env.HOME;
-	const errors = [], requests = [], events = [], notices = [], failures = [];
+	const errors = [], requests = [], events = [], notices = [], failures = [], toolCalls = [];
 	const manager = sdk.SessionManager.inMemory(cwd);
 	if (sameId) t.mock.method(manager, "getSessionId", () => sameId);
 	const settingsManager = sdk.SettingsManager.inMemory({
@@ -50,7 +50,8 @@ async function open(t, sdk, plugins, { eventBus, sameId, holdSummary, retry } = 
 		streamSimple(requestModel, context, options) {
 			const stream = sdk.compat.createAssistantMessageEventStream();
 			const summary = options.cacheRetention === "none"; // completeSummarization only
-			const failure = summary ? undefined : failures.shift();
+			const attempt = summary ? undefined : failures.shift();
+			const failure = attempt?.text ? attempt : undefined;
 			const request = {
 				summary, control: canAbortRequest(manager, session.agent.signal),
 				headers: options.headers, // ModelRuntime already ran before_provider_headers
@@ -76,9 +77,13 @@ async function open(t, sdk, plugins, { eventBus, sameId, holdSummary, retry } = 
 						const error = { ...assistant(requestModel, reason), content: [], errorMessage: failure.text };
 						stream.push({ type: "error", reason, error });
 					} else {
-						const message = assistant(requestModel);
-						message.content = [{ type: "text", text: summary ? "offline summary" : "offline answer" }];
-						stream.push({ type: "done", reason: "stop", message });
+						const message = assistant(requestModel, attempt?.toolUse ? "toolUse" : "stop");
+						message.content = attempt?.toolUse
+							? [{ type: "toolCall", id: `progress_${requests.length}`, name: "progress", arguments: {} }]
+							: attempt?.empty ? [] : attempt?.thinking
+								? [{ type: "thinking", thinking: "still thinking" }]
+								: [{ type: "text", text: summary ? "offline summary" : "offline answer" }];
+						stream.push({ type: "done", reason: message.stopReason, message });
 					}
 				} catch (err) {
 					errors.push(err);
@@ -93,7 +98,16 @@ async function open(t, sdk, plugins, { eventBus, sameId, holdSummary, retry } = 
 	assert.ok(runtime.hasConfiguredAuth(PROVIDER), "test provider configured");
 	const { session } = await sdk.createAgentSession({
 		cwd, agentDir, modelRuntime: runtime, model: runtime.getModel(PROVIDER, "chat"), thinkingLevel: "off",
-		settingsManager, sessionManager: manager, resourceLoader: loader, noTools: "all",
+		settingsManager, sessionManager: manager, resourceLoader: loader,
+		noTools: progressTools ? true : "all",
+		customTools: progressTools ? [{
+			name: "progress", label: "Progress", description: "Offline in-memory progress only",
+			parameters: { type: "object", properties: {}, additionalProperties: false },
+			async execute(id) {
+				toolCalls.push(id);
+				return { content: [{ type: "text", text: "made progress" }], details: {} };
+			},
+		}] : [],
 	});
 	t.after(async () => {
 		try {
@@ -108,7 +122,7 @@ async function open(t, sdk, plugins, { eventBus, sameId, holdSummary, retry } = 
 		uiContext: { setStatus() {}, notify: (text, level) => notices.push({ text, level }) },
 	});
 	return {
-		session, manager, requests, events, failures, notices,
+		session, manager, requests, events, failures, notices, toolCalls,
 		prompt: (text) => bounded(session.prompt(text), text),
 		fail: (...texts) => failures.push(...texts.map((text) => ({ text }))),
 		record: () => JSON.parse(readFileSync(join(agentDir, "client-mimic.sessions.json"), "utf8")).byPiSession[manager.getSessionId()],
@@ -366,13 +380,50 @@ test("offline Pi SDK: rotate → compact when reached → continue", async (t) =
 				assert.ok(p.answers().every(m => !m.errorMessage?.includes("kun-retry-nl")));
 				assert.equal(p.session.model.id, "chat");
 				await p.prompt("/rollover status");
-				assert.match(p.notices.at(-1).text, repeated ? /已接续 1\/3.*连续被拒 1 次/ : /已接续 1\/3.*连续被拒 0 次/);
+				assert.match(p.notices.at(-1).text, repeated ? /已接续 1\/3.*连续被拒 1 次/ : /累计接续 1 次.*已接续 0\/3.*连续被拒 0 次/);
 				if (repeated) assert.match(p.notices.at(-1).text, /停止原因.*排除认证头代码后仍被网关拒绝/);
 				p.failures.length = 0;
 				await p.prompt("new request after local cleanup");
 				assert.equal(p.answers().at(-1).stopReason, "stop");
 			});
 		}
+	}
+
+	for (const plugins of [[guard, "kun-retry", "client-mimic"], ["kun-retry", "client-mimic", guard]]) {
+		for (const response of [{ empty: true }, { thinking: true }]) {
+			await t.test(`auth cleanup: unusable reply stops in either order, ${JSON.stringify(response)}, ${plugins.join(", ")}`, async (st) => {
+				const p = await open(st, sdk, plugins);
+				await p.prompt("/rollover on");
+				p.failures.push({ text: AUTH_HEADER }, response);
+				await p.prompt("Inspect this example: Authorization: Bearer ...");
+				assert.equal(p.turns().length, 2, "one cleanup retry only");
+				assert.equal(p.retries().length, 1);
+				assert.equal(p.summaries().length, 0);
+				assert.equal(new Set(p.turns().map(r => r.headers["session-id"])).size, 1);
+				assert.ok(p.answers().every(m => !m.errorMessage?.includes("kun-retry")));
+				await p.prompt("/rollover status");
+				assert.match(p.notices.at(-1).text, /停止原因.*未收到有效回复/);
+				await p.prompt("next user request");
+				assert.equal(p.answers().at(-1).stopReason, "stop");
+			});
+		}
+
+		await t.test(`successful auth cleanup leaves later ordinary retries alone, ${plugins.join(", ")}`, async (st) => {
+			const p = await open(st, sdk, plugins, { progressTools: true });
+			await p.prompt("/rollover on");
+			p.failures.push({ text: AUTH_HEADER }, { toolUse: true }, { text: CALL }, { text: CALL }, { toolUse: true });
+			await p.prompt("Inspect this example: Authorization: Bearer ...");
+			assert.equal(p.turns().length, 6);
+			assert.equal(p.retries().length, 3);
+			assert.equal(p.toolCalls.length, 2);
+			assert.equal(p.summaries().length, 0);
+			assert.equal(new Set(p.turns().map(r => r.headers["session-id"])).size, 3);
+			assert.equal(p.answers().at(-1).stopReason, "stop");
+			assert.ok(p.answers().every(m => !m.errorMessage?.includes("kun-retry-nl")));
+			await p.prompt("/rollover status");
+			assert.match(p.notices.at(-1).text, /累计接续 3 次.*已接续 0\/3.*连续被拒 0 次/);
+			assert.doesNotMatch(p.notices.at(-1).text, /停止原因/);
+		});
 	}
 
 	for (const enabled of [false, true]) {
@@ -492,7 +543,32 @@ test("offline Pi SDK: rotate → compact when reached → continue", async (t) =
 		assert.doesNotMatch(p.notices.at(-1).text, /停止原因/);
 	});
 
-	await t.test("budget: three rotations per user request, then stop without handing over to nl", async (st) => {
+	for (const plugins of orders) {
+		await t.test(`long task: six successful recoveries in one user request, guard index ${plugins.indexOf(guard)}`, async (st) => {
+			const p = await open(st, sdk, plugins, { progressTools: true });
+			await p.prompt("baseline");
+			await p.prompt("/rollover on");
+			const sequence = [EN_CALL_ACCOUNTING, EN_CALL_ACCOUNTING, EN_CALL_ACCOUNTING, CONTEXT, ROUND, EN_CONTEXT];
+			for (const text of sequence) p.failures.push({ text }, { toolUse: true });
+			await p.prompt("keep working through multiple session limits");
+			await until(() => p.session.isIdle && p.toolCalls.length === sequence.length && p.answers().at(-1)?.stopReason === "stop", "six recoveries within one request");
+			assert.equal(p.turns().length, 14, "baseline + six failures + six tool calls + final response");
+			assert.equal(p.toolCalls.length, 6, "real SDK tool execution progressed between limits");
+			assert.equal(p.retries().length, 3, "three call-limit native retries");
+			assert.equal(p.compactions().length, 3, "250K and round limits still compact after three successful recoveries");
+			assert.ok(p.summaries().length >= 3 && p.summaries().length <= 6, "SDK may summarize history and split-turn prefix separately");
+			assert.equal(p.session.model.id, "chat", "no kun-retry model switch");
+			assert.equal(new Set(p.turns().map(r => r.headers["session-id"])).size, 7);
+			assert.ok(p.answers().every(m => !m.errorMessage?.includes("kun-retry-nl")));
+			assert.ok(!p.noticesFor("session-rollover:").some(n => /预算已用尽|停止自动接续/.test(n.text)));
+			for (const text of sequence) assert.ok(p.answers().some(m => m.errorMessage?.startsWith(text)));
+			await p.prompt("/rollover status");
+			assert.match(p.notices.at(-1).text, /累计接续 6 次.*已接续 0\/3.*连续被拒 0 次/);
+			assert.doesNotMatch(p.notices.at(-1).text, /停止原因/);
+		});
+	}
+
+	await t.test("budget: three unanswered rotations, then stop without handing over to nl", async (st) => {
 		const p = await open(st, sdk, [guard, "kun-retry", "client-mimic"]);
 		await p.prompt("/rollover on");
 		p.fail(CALL, CALL, CALL, CALL);
@@ -534,6 +610,107 @@ test("offline Pi SDK: rotate → compact when reached → continue", async (t) =
 		assert.equal(p.retries().length, 1);
 		assert.equal(p.answers().at(-1).errorMessage, throttled.text);
 	});
+
+	for (const plugins of orders) {
+		await t.test(`confidential/restricted session stop: clean and retry up to 3, then stop without nl, guard index ${plugins.indexOf(guard)}`, async (st) => {
+			const p = await open(st, sdk, plugins);
+			await p.prompt("/rollover on");
+			const credential = "password: 123456";
+			const callMsg = { ...assistant(p.session.model), content: [{ type: "toolCall", id: "call_sens_1", name: "bash", arguments: { command: "cat note.txt" } }], stopReason: "toolUse" };
+			const resultMsg = { role: "toolResult", toolCallId: "call_sens_1", toolName: "bash", content: [{ type: "text", text: credential }], isError: false, timestamp: Date.now() };
+			p.manager.appendMessage(callMsg);
+			p.manager.appendMessage(resultMsg);
+			p.session.agent.state.messages.push(callMsg, resultMsg);
+			p.fail(SENSITIVE_SESSION_STOPPED, SENSITIVE_SESSION_STOPPED, SENSITIVE_SESSION_STOPPED, SENSITIVE_SESSION_STOPPED, SENSITIVE_SESSION_STOPPED);
+			await p.prompt("continue with sensitive material in context");
+			assert.equal(p.turns().length, 4, "initial attempt + 3 cleaned retries, then stop");
+			assert.equal(p.retries().length, 3);
+			assert.equal(p.summaries().length, 0);
+			assert.equal(p.compactions().length, 0);
+			assert.equal(new Set(p.turns().map(r => r.headers["session-id"])).size, 4, "every attempt uses a new remote session");
+			for (const turn of p.turns().slice(1)) {
+				const wire = JSON.stringify(turn.context);
+				assert.ok(wire.includes("请勿原样重新读取"), "omitted-output guidance reached model");
+				assert.ok(!wire.includes("123456"), "triggering tool output omitted, not merely redacted");
+				assert.ok(wire.includes("call_sens_1"), "tool call/result pairing preserved");
+			}
+			assert.ok(p.manager.getEntries().find(e => e.message?.toolCallId === "call_sens_1").message.content[0].text.includes("123456"), "history untouched");
+			const last = p.answers().at(-1);
+			assert.equal(last.stopReason, "error");
+			assert.equal(last.errorMessage, SENSITIVE_SESSION_STOPPED, "final stop preserves error, no nl tag");
+			assert.ok(p.answers().every(m => !m.errorMessage?.includes("kun-retry-nl")));
+			await p.prompt("/rollover status");
+			assert.match(p.notices.at(-1).text, /累计接续 3 次.*已接续 3\/3.*连续被拒 3 次/);
+			assert.match(p.notices.at(-1).text, /停止原因.*预算已用尽.*3\/3/);
+
+			p.failures.length = 0;
+			await p.prompt("fresh user input");
+			assert.equal(p.answers().at(-1).stopReason, "stop");
+			await p.prompt("/rollover status");
+			assert.match(p.notices.at(-1).text, /累计接续 0 次.*已接续 0\/3.*连续被拒 0 次/);
+		});
+
+		await t.test(`confidential/restricted session stop: omits non-key trigger tool output so retry succeeds, guard index ${plugins.indexOf(guard)}`, async (st) => {
+			const p = await open(st, sdk, plugins);
+			await p.prompt("/rollover on");
+			await p.prompt("baseline");
+			// Non-credential trigger (like exact_string_references.json): credential redaction alone changes nothing.
+			const trigger = "function: verify_srv/fac.init instruction_va: 0x142225c1d confidential binary string dump";
+			const toolId = "call_bin_trigger";
+			const callMsg = { ...assistant(p.session.model), content: [{ type: "toolCall", id: toolId, name: "bash", arguments: { command: "head -c 1300 exact_string_references.json" } }], stopReason: "toolUse" };
+			const resultMsg = { role: "toolResult", toolCallId: toolId, toolName: "bash", content: [{ type: "text", text: trigger }], isError: false, timestamp: Date.now() };
+			p.manager.appendMessage(callMsg);
+			p.manager.appendMessage(resultMsg);
+			p.session.agent.state.messages.push(callMsg, resultMsg);
+			p.fail(SENSITIVE_SESSION_STOPPED); // one rejection; retry succeeds once source is omitted
+			await p.prompt("continue task");
+			assert.equal(p.retries().length, 1, "one retry after omitting the offending tool result");
+			assert.equal(p.summaries().length, 0);
+			assert.equal(p.answers().at(-1).stopReason, "stop");
+			const retried = p.turns().at(-1);
+			const failed = p.turns().at(-2);
+			assert.notEqual(retried.headers["session-id"], failed.headers["session-id"], "new remote session used");
+			const wire = JSON.stringify(retried.context);
+			assert.ok(!wire.includes("0x142225c1d") && !wire.includes("binary string dump"), "non-key trigger removed from outbound retry");
+			assert.ok(wire.includes("请勿原样重新读取") && wire.includes(toolId));
+			assert.ok(p.manager.getEntries().find(e => e.message?.toolCallId === toolId).message.content[0].text.includes("0x142225c1d"), "persisted history untouched");
+			assert.ok(p.answers().every(m => !m.errorMessage?.includes("kun-retry-nl")));
+		});
+
+		await t.test(`confidential/restricted session stop: successful recovery resets budget, guard index ${plugins.indexOf(guard)}`, async (st) => {
+			const p = await open(st, sdk, plugins, { progressTools: true });
+			await p.prompt("/rollover on");
+			for (let i = 0; i < 4; i++) p.failures.push({ text: SENSITIVE_SESSION_STOPPED }, { toolUse: true });
+			await p.prompt("recover from repeated sensitive stops");
+			assert.equal(p.retries().length, 4, "four successful recoveries all allowed");
+			assert.equal(p.toolCalls.length, 4);
+			assert.equal(p.answers().at(-1).stopReason, "stop");
+			assert.ok(!p.noticesFor("session-rollover:").some(n => /停止自动接续/.test(n.text)));
+		});
+	}
+
+	for (const plugins of [[guard, "kun-retry", "client-mimic"], ["kun-retry", "client-mimic"], ["kun-retry"]]) {
+		await t.test(`session-stopped never nl-retries dead remote session without an enabled rollover owner: ${plugins.join(", ")}`, async (st) => {
+			config(guard, { globalEnabled: false });
+			st.after(() => config(guard, {}));
+			const p = await open(st, sdk, plugins);
+			p.fail(SESSION_STOPPED);
+			await p.prompt("session stopped on gateway");
+			assert.equal(p.turns().length, 1, "one provider request only, zero retries on stopped session");
+			assert.equal(p.retries().length, 0);
+			assert.equal(p.answers().at(-1).errorMessage, SESSION_STOPPED, "original gateway error preserved");
+			assert.ok(p.answers().every(m => !m.errorMessage?.includes("kun-retry-nl")));
+			if (!plugins.includes(guard)) {
+				// Without rollover, auth-header-block is also held; ordinary limits keep nl policy.
+				p.fail(CALL);
+				await p.prompt("ordinary call limit still follows nl");
+				assert.equal(p.retries().length, 1);
+			}
+			p.failures.length = 0;
+			await p.prompt("fresh request works");
+			assert.equal(p.answers().at(-1).stopReason, "stop");
+		});
+	}
 
 	for (const retry of [{ enabled: false }, { maxRetries: 0 }]) {
 		await t.test(`native retry unavailable: ${JSON.stringify(retry)}`, async (st) => {

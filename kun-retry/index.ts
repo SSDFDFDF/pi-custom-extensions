@@ -607,18 +607,27 @@ export default function kunRetry(pi: ExtensionAPI) {
 		//   so a second hint or a model switch would fight it;
 		// - unmarked: it deliberately stopped (rotation failed, budget exhausted,
 		//   round limit, compaction running), and nl mode must not loop on the same session.
+		const authRecoveryNeedsOwner = isAuthHeaderRecovery(ctx.sessionManager)
+			&& (message.stopReason === "error"
+				|| (message.stopReason === "stop" || message.stopReason === "toolUse") && isEmptyAssistantContent(message.content));
 		if (isSessionLimitMarked(message) || (guardedManagers.has(ctx.sessionManager)
-			&& (matchSessionLimit(message) || message.stopReason === "error" && isAuthHeaderRecovery(ctx.sessionManager)))) {
+			&& (matchSessionLimit(message) || authRecoveryNeedsOwner))) {
 			errorStreak = 0;
 			record(owner, "message_end_classified", { stopReason: message.stopReason, reason: "session_limit", rewritten: false });
 			return;
 		}
-		// Rollover may retry only after excluding the prohibited code. Without that
-		// owner, nl mode must not resend the unchanged request or switch models.
-		if (matchSessionLimit(message) === "auth-header-block") {
+		// Rollover owns cleanup/rotation for auth-header blocks and stopped sessions when
+		// enabled. Without that owner, never nl-retry a dead remote session or a prohibited
+		// snippet in place, and never switch models around them.
+		const limitKind = matchSessionLimit(message);
+		if (limitKind === "auth-header-block" || limitKind === "session-stopped") {
 			errorStreak = 0;
 			ctx.abort();
-			record(owner, "message_end_classified", { stopReason: message.stopReason, reason: "auth_header_block", rewritten: false });
+			record(owner, "message_end_classified", {
+				stopReason: message.stopReason,
+				reason: limitKind === "auth-header-block" ? "auth_header_block" : "session_stopped",
+				rewritten: false,
+			});
 			return;
 		}
 		const userCancelled = resolveSession(owner.manager)?._agentRunAbortRequested === true;

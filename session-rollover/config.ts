@@ -10,7 +10,7 @@ interface RolloverConfig {
 	callLimit: number;
 	/** 本地估算达到该 token 数时，命中上限错误后先压缩再接续。 */
 	compactAtTokens: number;
-	/** 同一次用户请求内最多接续几次；达到后停止，不再交给无限重试。 */
+	/** 未收到有效回复期间最多接续几次；有效文本或工具调用会重置。 */
 	maxContinuations: number;
 	/** 压缩完成后发给模型的接续语。 */
 	continuePrompt: string;

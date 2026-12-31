@@ -38,8 +38,15 @@ Explicit gateway privacy/compliance rejections prohibiting authentication-header
 (`auth-header-block`) are owned by session-rollover when enabled: it excludes complete
 header entries from outbound context copies before requesting one native retry. Kun-retry
 leaves that decision alone, without an nl hint or model switch, regardless of load order.
+An empty/thinking-only cleanup response also stays with session-rollover; after usable
+progress its recovery guard is released, so later ordinary retries are unaffected.
 If session-rollover is disabled or absent, kun-retry preserves the original error and
 stops instead of resubmitting the unchanged request; exclude the file/snippet first.
+For `session-stopped` (the gateway stopped this remote session and told the client to
+start a new one), session-rollover rotates to a fresh remote identity, progressively
+omits recent toolResult batches on outbound copies, and retries within the normal
+`maxContinuations` budget. Even without an enabled session-rollover, kun-retry never
+nl-retries `session-stopped` on the dead remote session and stops with the original error.
 
 Restart once when upgrading from an implementation that patched run cancellation. Legacy soft-abort globals and wrappers are not migrated. Subsequent reloads of this version are supported.
 
