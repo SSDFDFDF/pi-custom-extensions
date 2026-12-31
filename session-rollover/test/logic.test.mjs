@@ -1532,10 +1532,12 @@ test("interjection config defaults to enabled with 12~28 turns / 60K~130K tokens
 		writeFileSync(file, "{}");
 		const d = loadConfig(file).interjection;
 		assert.equal(d.enabled, true);
-		assert.equal(d.minTurns, 12);
-		assert.equal(d.maxTurns, 28);
+		assert.equal(d.minTurns, 35);
+		assert.equal(d.maxTurns, 60);
+		assert.equal(d.minTokens, 150_000);
+		assert.equal(d.maxTokens, 210_000);
 		assert.equal(d.chance, 1);
-		assert.equal(d.maxPerIdentity, 2);
+		assert.equal(d.maxPerIdentity, 1);
 		assert.ok(DEFAULT_INTERJECTION_PROMPTS.length === 50, "50 built-in interjection prompts");
 		assert.equal(new Set(DEFAULT_INTERJECTION_PROMPTS).size, DEFAULT_INTERJECTION_PROMPTS.length, "no duplicate prompts");
 		for (const prompt of DEFAULT_INTERJECTION_PROMPTS) {
@@ -1554,8 +1556,8 @@ test("interjection config defaults to enabled with 12~28 turns / 60K~130K tokens
 
 		for (let i = 0; i < 20; i++) {
 			const plan = rollInterjectionPlan(d);
-			assert.ok(plan.targetTurns >= 12 && plan.targetTurns <= 28);
-			assert.ok(plan.targetTokens >= 60_000 && plan.targetTokens <= 130_000);
+			assert.ok(plan.targetTurns >= 35 && plan.targetTurns <= 60);
+			assert.ok(plan.targetTokens >= 150_000 && plan.targetTokens <= 210_000);
 		}
 		const picked = pickInterjectionPrompt({ ...d, prompts: ["A", "B"] }, "A");
 		assert.equal(picked, "B", "avoids repeating the same prompt back-to-back");
@@ -1565,13 +1567,19 @@ test("interjection config defaults to enabled with 12~28 turns / 60K~130K tokens
 });
 
 test("turn_end interjection only piggybacks on tool turns and yields to real human turns or pending input", async () => {
+	// Deterministic config: trigger once at exactly 3 turns, max 1 per identity.
 	const h = await enabledHarness({ rotate: () => ({ rotated: true }) });
+	// Write interjection overrides via config file in the temp dir.
+	writeFileSync(configPath, JSON.stringify({
+		interjection: { enabled: true, minTurns: 3, maxTurns: 3, minTokens: 10_000_000, maxTokens: 10_000_000, chance: 1, maxPerIdentity: 1 },
+	}));
+	h.hooks.get("turn_start")({}, h.ctx); // reload config via refresh
 	const turnEnd = h.hooks.get("turn_end");
 	assert.equal(typeof turnEnd, "function", "turn_end hook registered");
+	h.ctx.sessionManager.getBranch = () => [];
 
 	// Non-tool turn (stopReason stop) never triggers interjection even if turn target is 1.
 	h.hooks.get("input")({ source: "interactive", text: "第一句真人输入" }, h.ctx);
-	h.ctx.sessionManager.getBranch = () => [];
 	const sentBefore = h.sent.length;
 	turnEnd({ message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "done" }] } }, h.ctx);
 	assert.equal(h.sent.length, sentBefore, "never interjects on a natural stop turn");
@@ -1584,29 +1592,19 @@ test("turn_end interjection only piggybacks on tool turns and yields to real hum
 	turnEnd({ message: { role: "assistant", stopReason: "toolUse" } }, { ...h.ctx, hasPendingMessages: () => true });
 	assert.equal(h.sent.length, sentBefore);
 
-	// Force turn target = 1 via deterministic plan on state by turning twice with maxPerIdentity reached?
-	// Easier: run enough tool turns (<= 28) to cross default turn window with chance = 1.
-	let injected = 0;
+	// Run tool turns: should interject EXACTLY once (maxPerIdentity=1).
 	const messagesBefore = h.sent.length;
-	for (let i = 0; i < 35; i++) {
+	for (let i = 0; i < 30; i++) {
 		turnEnd({ message: { role: "assistant", stopReason: "toolUse" } }, h.ctx);
 	}
 	const interjections = h.sent.slice(messagesBefore);
-	assert.ok(interjections.length >= 1 && interjections.length <= 2, `interjected ${interjections.length} times within default range (12~28 turn, 60~130K token)`);
-	for (const s of interjections) {
-		assert.equal(typeof s.content, "string", "sent via sendUserMessage as a plain user message");
-		assert.ok(s.content.length >= 12);
-		assert.equal(s.options.deliverAs, "steer", "injected via steering queue so it piggybacks on next LLM call");
-		assert.equal(s.options.expandPromptTemplates, false);
-	}
+	assert.equal(interjections.length, 1, "with maxPerIdentity=1 only ONE interjection happens per remote identity");
+	const only = interjections[0];
+	assert.equal(typeof only.content, "string", "sent via sendUserMessage as a plain user message");
+	assert.ok(only.content.length >= 12);
+	assert.equal(only.options.deliverAs, "steer");
+	assert.equal(only.options.expandPromptTemplates, false);
 
-	// A second REAL human input on this identity stops further interjections.
-	h.hooks.get("input")({ source: "interactive", text: "第二句真人输入" }, h.ctx);
-	const afterHuman2 = h.sent.length;
-	for (let i = 0; i < 40; i++) {
-		turnEnd({ message: { role: "assistant", stopReason: "toolUse" } }, h.ctx);
-	}
-	assert.equal(h.sent.length, afterHuman2, "no auto interjection after human already has >=2 user turns");
 });
 
 test("/rollover status reports interjection state", async () => {

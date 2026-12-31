@@ -170,7 +170,7 @@ This session was stopped because it may contain confidential or restricted sensi
 
 开启 rollover 后，默认自动开启**中途随机插话**（完全自动，**你不需要打字**）：
 
-- **触发点随机**：每个远端标识独立随机抽取两个阈值（轮次 **12～28 轮**之间随机一轮，以及上下文 **6万～13万 tokens** 之间随机一点），**谁先到就按谁触发**，保证远在 100 turns / 100 calls / 250K 上限之前就把第 2 个 `user` 轮补进去。
+- **触发点随机**：每个远端标识独立随机抽取两个阈值（轮次 **35～60 轮**之间随机一轮，以及上下文 **15万～21万 tokens** 之间随机一点——贴近 250K 阈值前才兜底，避免前中期频繁插话），**谁先到就按谁触发**，保证远在 100 turns / 100 calls / 250K 上限之前就把第 2 个 `user` 轮补进去。
 - **以原生 `user` 消息身份插入**：通过 `pi.sendUserMessage(..., { deliverAs: "steer" })` 进入 steering 队列，**本地会话文件、终端界面、远端 HTTP 请求三处都是标准 `role: "user"` 消息**，不带 `customType`、不显示任何扩展标签。只在助手以 `toolUse` 结束、`toolResult` 已落库后插入（紧跟工具结果之后），搭下一轮本来就要发的请求上线，**不额外多花 API 调用**、绝不出现连续两条 `user`、绝不拆散工具配对。
 - **不拽醒已停下的模型**：模型如果已经正常答完话停下（`stopReason: "stop"`），绝不插话，不会自己把模型叫醒多跑。
 - **自动从话术池随机挑（零任务干预原则）**：内置 50 句长度均在 12 字以上、只涉及“沟通状态”（“没新补充/按原计划/不用等我/继续”）的随口自然句子，**绝不布置额外动作**（不说“顺手跑测试/检查代码/核对结果”，避免模型中断手头工作去烧工具调用）、**不暗示走偏或卡壳**（不提“换思路/别反复试”，避免模型放弃正确方案）、**不带“汇报/总结”字眼**（避免诱导模型提前输出总结结束当前轮次），连续两句不重复。你也可以在配置里用 `prompts` 换成自己的话术清单（建议同样保持“零任务干预”）。
@@ -188,12 +188,12 @@ This session was stopped because it may contain confidential or restricted sensi
   "packCompactedHistoryToFile": true,
   "interjection": {
     "enabled": true,
-    "minTurns": 12,
-    "maxTurns": 28,
-    "minTokens": 60000,
-    "maxTokens": 130000,
+    "minTurns": 35,
+    "maxTurns": 60,
+    "minTokens": 150000,
+    "maxTokens": 210000,
     "chance": 1,
-    "maxPerIdentity": 2,
+    "maxPerIdentity": 1,
     "prompts": []
   },
   "notify": true
