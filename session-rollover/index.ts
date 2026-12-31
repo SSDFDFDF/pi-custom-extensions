@@ -3,7 +3,8 @@
  * 会话上限和凭据拦截共用接续预算，但只有前者会轮换标识或压缩。详见 README.md。
  */
 
-import type { ExtensionAPI, ExtensionContext, MessageEndEvent } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, MessageEndEvent, SessionBeforeCompactEvent } from "@earendil-works/pi-coding-agent";
+import { PREPARE_COMPACTION, type CompactionHandoff } from "../shared/compaction-handoff.ts";
 import {
 	excludeAuthHeaderContext,
 	isAuthHeaderRecovery,
@@ -431,25 +432,39 @@ export default function sessionRollover(pi: ExtensionAPI): void {
 		states.delete(ctx.sessionManager);
 	});
 
-	pi.on("session_before_compact", (event, ctx) => {
-		const state = states.get(ctx.sessionManager);
+	function prepareCompaction(event: SessionBeforeCompactEvent, manager: object) {
+		const state = states.get(manager);
 		const enabled = !!state && state.mode !== "off";
 		// 1. Rollover-managed compaction: summarize ALL prior history and retain no old
-		// tail. Mutate preparation in place so compact-model / default compact both use it.
+		// tail. This also runs through the synchronous handoff before compact-model,
+		// independent of session_before_compact handler order.
 		if (state?.compacting) {
 			state.summaryOnlyCompaction = true;
-			prepareSummaryOnlyCompaction(event.preparation as unknown as Record<string, unknown>);
+			prepareSummaryOnlyCompaction(event.preparation as unknown as Record<string, unknown>, event.branchEntries);
 			return undefined;
 		}
 		// 2. Unmanaged automatic compaction (threshold / overflow) on the same session id
 		// would shrink assistant turns seen by the server. Block it when enabled; rollover
 		// handles context pressure by rotating to a fresh remote identity instead.
-		if (enabled) refresh(ctx);
 		if (enabled && config.blockAutoCompaction && (event.reason === "threshold" || event.reason === "overflow")) {
-			notify(ctx, "已阻止同一会话标识下的本地自动压缩（避免历史助手轮数被压短）；达到网关上限后将自动换标识整理上下文。");
 			return { cancel: true };
 		}
 		return undefined;
+	}
+
+	pi.events.on(PREPARE_COMPACTION, data => {
+		const handoff = data as CompactionHandoff;
+		if (prepareCompaction(handoff.event, handoff.manager)?.cancel) handoff.cancel = true;
+	});
+
+	pi.on("session_before_compact", (event, ctx) => {
+		const state = states.get(ctx.sessionManager);
+		if (state && state.mode !== "off") refresh(ctx);
+		const result = prepareCompaction(event, ctx.sessionManager);
+		if (result?.cancel) {
+			notify(ctx, "已阻止同一会话标识下的本地自动压缩（避免历史助手轮数被压短）；达到网关上限后将自动换标识整理上下文。");
+		}
+		return result;
 	});
 
 	pi.on("session_compact", (event, ctx) => {

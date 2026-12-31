@@ -25,6 +25,7 @@ import {
 } from "./config.ts";
 import { handleBeforeCompact, readRetrySettings, type ModelResolution } from "./decide.ts";
 import { activeMimicProfile, createRewritingStreamFn, type StreamSimpleLike } from "./mimic.ts";
+import { PREPARE_COMPACTION, type CompactionHandoff } from "../shared/compaction-handoff.ts";
 
 function notify(ctx: ExtensionContext, level: "info" | "warning" | "error", message: string): void {
 	if (ctx.hasUI) ctx.ui.notify(message, level);
@@ -101,6 +102,12 @@ export default function compactModel(pi: ExtensionAPI) {
 
 		// 零侵入退出：未配置时不碰任何东西。
 		if (!(cfg.enabled && cfg.provider && cfg.model)) return undefined;
+
+		// A later session_before_compact handler cannot change a result we already
+		// generated. Ask the policy owner before reading preparation or calling a model.
+		const handoff: CompactionHandoff = { manager: ctx.sessionManager, event };
+		pi.events.emit(PREPARE_COMPACTION, handoff);
+		if (handoff.cancel) return { cancel: true };
 
 		const modelResolution = await resolveModel(ctx, cfg);
 		const decision = await handleBeforeCompact({

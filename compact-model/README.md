@@ -64,6 +64,17 @@ Claude Code 的 `metadata.user_id`、`x-anthropic-billing-header` preamble 一�
 `/compact-model mimic off` 可单独关掉这层适配（伪装只用于主对话）。
 `/compact-model status` 会显示当前生效的 profile。
 
+## 与 session-rollover 协作
+
+调用摘要模型前，通过 `../shared/compaction-handoff.ts` 的同步事件
+`pi:prepare-compaction` 让 rollover 按当前 `sessionManager` 确定保留策略，
+而不是等它后续的 `session_before_compact` 钩子修改已经生成结果所用的准备对象。
+因此两种加载顺序都能正确执行“完整摘要、不留旧尾部”；普通 `/compact` 不变，
+被 rollover 禁止的自动压缩也不会先浪费一次摘要请求。
+
+更新后需同时 `/reload` 两个扩展；未加载 rollover 时，该事件没有处理方，
+保持原版保留策略。回归验证见 `../session-rollover/test/compaction-handoff.test.mjs`。
+
 ## 命令
 
 ```

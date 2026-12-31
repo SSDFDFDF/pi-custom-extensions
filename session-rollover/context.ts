@@ -1,6 +1,7 @@
 import { mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
+import { buildSessionContext, type SessionEntry } from "@earendil-works/pi-coding-agent";
 
 /** Prefix marking a compaction whose retained history must be summary-only. */
 export const SUMMARY_ONLY_KEPT_ID_PREFIX = "rollover-summary-only-";
@@ -19,17 +20,36 @@ export function isSummaryOnlyKeptId(value: unknown): value is string {
 
 /**
  * Mutate a Pi CompactionPreparation in place so the summary covers ALL prior history
- * and keeps no old tail entries. Returning undefined to Pi means we never overwrite
- * another plugin's `session_before_compact` result (e.g. compact-model), while both
- * compact-model and default compaction read the same `preparation` object.
+ * and keeps no old tail entries. Must run BEFORE the summary is generated; applying
+ * it twice to the same preparation must preserve the cut point already returned.
  */
-export function prepareSummaryOnlyCompaction(preparation: Record<string, unknown>): void {
+export function prepareSummaryOnlyCompaction(preparation: Record<string, unknown>, branchEntries: SessionEntry[] = []): void {
+	if (isSummaryOnlyKeptId(preparation.firstKeptEntryId)) return;
 	const messages = Array.isArray(preparation.messagesToSummarize) ? preparation.messagesToSummarize : [];
 	const turnPrefix = Array.isArray(preparation.turnPrefixMessages) ? preparation.turnPrefixMessages : [];
-	const merged = [...messages, ...turnPrefix].filter((m) => {
+	// The preparation arrays EXCLUDE the retained tail. Read the active projection
+	// so clearing that tail does not silently discard the latest task state, and
+	// context-edited/previously compacted messages are not resurrected.
+	const all = branchEntries.length ? buildSessionContext(branchEntries).messages : [...messages, ...turnPrefix];
+	const merged = all.filter((m) => {
 		if (!m || typeof m !== "object") return false;
-		return (m as { role?: unknown }).role !== "system";
+		return m.role !== "system" && m.role !== "compactionSummary"
+			&& !(m.role === "custom" && m.customType === INTERNAL_TRIGGER_TYPE);
 	});
+	// Pi extracted file operations only from the original summary span; include
+	// the formerly retained tail too, using the same read/write/edit categories.
+	const fileOps = preparation.fileOps as { read: Set<string>; written: Set<string>; edited: Set<string> } | undefined;
+	if (fileOps) for (const message of merged) {
+		const calls = message.role === "assistant" && Array.isArray(message.content) ? message.content
+			: message.role === "toolResult" ? message.nestedCalls?.calls ?? [] : [];
+		for (const call of calls) {
+			const path = call.arguments?.path;
+			if (typeof path !== "string") continue;
+			if (call.name === "read") fileOps.read.add(path);
+			else if (call.name === "write") fileOps.written.add(path);
+			else if (call.name === "edit") fileOps.edited.add(path);
+		}
+	}
 	preparation.messagesToSummarize = merged;
 	preparation.turnPrefixMessages = [];
 	preparation.isSplitTurn = false;

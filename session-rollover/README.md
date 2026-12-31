@@ -201,8 +201,10 @@ This session was stopped because it may contain confidential or restricted sensi
 
 ## 与其他插件的关系
 
-- 部署时保留 `session-rollover/` 下的 `index.ts`（事件与命令）、`context.ts`（摘要清洗与历史打包）、`config.ts`（配置读写）、`service.ts`（可选服务适配），以及 `../shared/session-limit.ts`（与 `kun-retry` 共用的识别规则）。
-- 与 `compact-model` 协作：rollover 压缩时在 `session_before_compact` 原地修改 `preparation` 并返回 `undefined`，不覆盖 `compact-model` 的 `compaction` 返回值，因此**不依赖插件加载顺序**；出站 `context` 钩子还会做第二层尾部过滤保险。
+- 部署时保留 `session-rollover/` 下的 `index.ts`（事件与命令）、`context.ts`（摘要清洗与历史打包）、`config.ts`（配置读写）、`service.ts`（可选服务适配），以及 `../shared/session-limit.ts`（与 `kun-retry` 共用的识别规则）、`../shared/compaction-handoff.ts`（与 `compact-model` 共用的压缩交接契约）。
+- 与 `compact-model` 协作：它在调用摘要模型**之前**通过同步事件 `pi:prepare-compaction` 询问 rollover 的保留/取消策略，按实际 `sessionManager` 对象隔离，因此**不依赖插件加载顺序**。准备过程幂等，不会在后续钩子中重新生成切点。普通 `/compact` 仍保留原切点；非 rollover 自动压缩可在摘要调用前被取消。
+- rollover 的“仅摘要”准备使用 Pi 当前分支的上下文投影，包含原本保留的尾部及其文件操作，不仅是 `messagesToSummarize + turnPrefixMessages`；尊重已有压缩边界和上下文编辑，不重新带回已省略的原始消息。`previousSummary` 仍由 Pi 单独传入。出站 `context` 钩子保留第二层尾部过滤保险。
+- 更新后执行 `/reload`（或重启会话），同时加载新版 `session-rollover`、`compact-model` 和共享契约。修复只影响之后的压缩，不改写已有 JSONL 压缩节点，也不会恢复服务端已不再收到的历史助手轮数。
 - 不新开 Pi 会话，不安装请求中间件，不接管压缩实现，不修改 `client-mimic` 的 profile。
 - 需要 `client-mimic` 提供会话标识轮换；版本过旧、不支持轮换时会明确报错并停止。
 - 全局启用时会让 `client-mimic` 放弃父会话标识继承（见上）。
@@ -217,4 +219,4 @@ npm run check
 npm test
 ```
 
-`test/logic.test.mjs` 覆盖识别规则与决策分支。`test/sdk.test.mjs` 使用真实 Pi SDK、临时配置和模拟 provider，验证插件加载顺序、轮换、压缩、接续、终止条件和会话隔离；它依赖完整仓库下的同级插件，并禁用外部网络。
+`test/logic.test.mjs` 覆盖识别规则与决策分支。`test/sdk.test.mjs` 使用真实 Pi SDK、临时配置和模拟 provider，验证插件加载顺序、轮换、压缩、接续、终止条件和会话隔离。`test/compaction-handoff.test.mjs` 同时启用真实 `compact-model` 与 rollover，覆盖两种加载顺序、完整尾部摘要、普通压缩、原生回退和摘要失败。SDK 测试依赖完整仓库下的同级插件，并禁用外部网络。

@@ -28,6 +28,7 @@ beforeEach((t) => {
 const jiti = createJiti(import.meta.url);
 const shared = await jiti.import("../../shared/session-limit.ts");
 const { default: rollover } = await jiti.import("../index.ts");
+const { prepareSummaryOnlyCompaction } = await jiti.import("../context.ts");
 const failure = (errorMessage, patch = {}) => ({ role: "assistant", provider: PROVIDER, stopReason: "error", errorMessage, ...patch });
 
 function gatewayError(message) {
@@ -747,6 +748,7 @@ function harness({
 	compact,
 } = {}) {
 	const hooks = new Map();
+	const events = new Map();
 	const toggles = [];
 	const notices = [];
 	const statuses = [];
@@ -768,7 +770,10 @@ function harness({
 	rollover({
 		getSettings,
 		on: (name, handler) => hooks.set(name, handler),
-		events: { emit: (_, data) => toggles.push(data) },
+		events: {
+			emit: (name, data) => { toggles.push(data); events.get(name)?.(data); },
+			on: (name, handler) => { events.set(name, handler); },
+		},
 		registerCommand: (name, options) => { assert.equal(name, "rollover"); command = options; },
 		sendUserMessage: (content, options) => sent.push({ content, options }),
 		sendMessage: (message, options) => {
@@ -784,7 +789,7 @@ function harness({
 		});
 	}
 	return {
-		hooks, toggles, notices, statuses, sent, ctx, aborted,
+		hooks, toggles, notices, statuses, sent, ctx, aborted, events,
 		complete: command.getArgumentCompletions,
 		command: (args) => command.handler(args, ctx),
 		end: (message, patch = {}) => hooks.get("message_end")({ message }, { ...ctx, ...patch }),
@@ -1269,6 +1274,59 @@ test("summary-only compaction preparation covers all old messages and keeps no o
 	const projected = piBuildSessionContext(sdkEntries, "e3", byId).messages.filter(m => m.role !== "system");
 	assert.deepEqual(projected.map(m => m.role), ["compactionSummary", "assistant"]);
 	assert.equal(projected[1].content[0].text, "brand new reply");
+});
+
+test("summary-only preparation includes edited active tail and file operations exactly once", () => {
+	// Use real projection to verify old checkpoints and omitted raw messages are
+	// not resurrected when expanding the summary span to include its former tail.
+	const entries = [];
+	const append = (id, entry) => entries.push({ id, parentId: entries.at(-1)?.id ?? null, timestamp: "2026-12-31T00:00:00.000Z", ...entry });
+	append("old", { type: "message", message: { role: "user", content: "COMPACTED_AWAY" } });
+	append("checkpoint", { type: "compaction", summary: "PREVIOUS_SUMMARY", firstKeptEntryId: "checkpoint", tokensBefore: 100 });
+	append("recent", { type: "message", message: { role: "user", content: "RAW_RECENT_CONTENT" } });
+	append("replacement", { type: "context_edit", targetId: "recent", replacement: { content: "EDITED_RECENT_CONTENT" } });
+	append("omitted", { type: "message", message: { role: "assistant", content: [{ type: "text", text: "OMITTED_REPLY" }], stopReason: "stop" } });
+	append("omission", { type: "context_edit", targetId: "omitted", replacement: null });
+	append("files", { type: "message", message: { role: "assistant", content: [
+		{ type: "toolCall", name: "read", arguments: { path: "tail-read.ts" } },
+		{ type: "toolCall", name: "write", arguments: { path: "tail-written.ts" } },
+		{ type: "toolCall", name: "edit", arguments: { path: "tail-edited.ts" } },
+	], stopReason: "toolUse" } });
+	append("trigger", { type: "custom_message", customType: "session-rollover-continue", content: "", display: false });
+	const before = structuredClone(entries);
+	const prep = {
+		firstKeptEntryId: "recent", messagesToSummarize: [], turnPrefixMessages: [], isSplitTurn: false,
+		previousSummary: "PREVIOUS_SUMMARY", fileOps: { read: new Set(), written: new Set(), edited: new Set() },
+	};
+	prepareSummaryOnlyCompaction(prep, entries);
+	const text = JSON.stringify(prep.messagesToSummarize);
+	assert.ok(text.includes("EDITED_RECENT_CONTENT"));
+	assert.doesNotMatch(text, /COMPACTED_AWAY|RAW_RECENT_CONTENT|OMITTED_REPLY|PREVIOUS_SUMMARY|session-rollover-continue/);
+	assert.equal(prep.previousSummary, "PREVIOUS_SUMMARY", "previous summary remains in Pi's separate field");
+	assert.deepEqual([...prep.fileOps.read], ["tail-read.ts"]);
+	assert.deepEqual([...prep.fileOps.written], ["tail-written.ts"]);
+	assert.deepEqual([...prep.fileOps.edited], ["tail-edited.ts"]);
+	const snapshot = structuredClone(prep);
+	prepareSummaryOnlyCompaction(prep, entries);
+	assert.deepEqual(prep, snapshot, "handoff + ordinary hook do not regenerate the sentinel or duplicate content");
+	assert.deepEqual(entries, before, "raw history unchanged");
+});
+
+test("compaction handshake only changes the exact active manager", async () => {
+	const h = await enabledHarness({ compact: () => {} });
+	h.end(failure(ROUND));
+	const handler = h.events.get("pi:prepare-compaction");
+	const event = () => ({ reason: "manual", preparation: { firstKeptEntryId: "keep", messagesToSummarize: [], turnPrefixMessages: [] }, branchEntries: [] });
+	const foreign = event();
+	handler({ manager: { getSessionId: () => "pi-session" }, event: foreign });
+	assert.equal(foreign.preparation.firstKeptEntryId, "keep", "equal session ID is not manager ownership");
+	const own = event();
+	handler({ manager: h.ctx.sessionManager, event: own });
+	assert.match(own.preparation.firstKeptEntryId, /^rollover-summary-only-/);
+	h.hooks.get("session_shutdown")({}, h.ctx);
+	const afterShutdown = event();
+	handler({ manager: h.ctx.sessionManager, event: afterShutdown });
+	assert.equal(afterShutdown.preparation.firstKeptEntryId, "keep");
 });
 
 test("context hook strips compaction wrappers and includes packed reference file path without touching input", async () => {
