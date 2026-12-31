@@ -112,7 +112,6 @@ interface SessionState {
 	lastInterjection?: string;
 }
 
-const INTERJECTION_CUSTOM_TYPE = "session-rollover-interjection";
 
 function normalizeArgs(args: string): string {
 	return args.trimStart().toLowerCase().replace(/\s+/g, " ");
@@ -417,10 +416,7 @@ export default function sessionRollover(pi: ExtensionAPI): void {
 		const hitMode = turnHit ? "turns" : "tokens";
 		advanceInterjectionPlan(plan, cfg);
 		try {
-			pi.sendMessage(
-				{ customType: INTERJECTION_CUSTOM_TYPE, content: text, display: true },
-				{ deliverAs: "steer", triggerTurn: true },
-			);
+			pi.sendUserMessage(text, { deliverAs: "steer", expandPromptTemplates: false });
 			notify(ctx, `已自动插一句用户补充（按${hitMode === "turns" ? "轮次" : "token"}随机点触发；本标识第 ${state.interjections}/${cfg.maxPerIdentity} 句），避免远端会话只有 1 轮 user。`);
 		} catch {
 			/* Optional protection: never break the agent loop. */

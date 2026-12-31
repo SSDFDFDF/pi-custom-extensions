@@ -1481,9 +1481,10 @@ test("turn_end interjection only piggybacks on tool turns and yields to real hum
 	const interjections = h.sent.slice(messagesBefore);
 	assert.ok(interjections.length >= 1 && interjections.length <= 2, `interjected ${interjections.length} times within default range (12~28 turn, 60~130K token)`);
 	for (const s of interjections) {
-		assert.equal(s.message.customType, "session-rollover-interjection");
+		assert.equal(typeof s.content, "string", "sent via sendUserMessage as a plain user message");
+		assert.ok(s.content.length > 5);
 		assert.equal(s.options.deliverAs, "steer", "injected via steering queue so it piggybacks on next LLM call");
-		assert.ok(typeof s.message.content === "string" && s.message.content.length > 5);
+		assert.equal(s.options.expandPromptTemplates, false);
 	}
 
 	// A second REAL human input on this identity stops further interjections.

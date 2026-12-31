@@ -944,6 +944,11 @@ test("offline Pi SDK: rotate → compact when reached → continue", async (t) =
 		const userMsgs = msgs.filter((m) => m.role === "user");
 		const textOf = (m) => typeof m.content === "string" ? m.content : (m.content || []).map(c => c.text ?? "").join("");
 		assert.ok(userMsgs.length >= 2, `expected >=2 user turns on the wire, got ${userMsgs.length}`);
+		// Locally and in UI it is also a native role:"user" message (no customType tag like session-rollover-interjection):
+		const localUsers = p.manager.getEntries().filter((e) => e.message?.role === "user");
+		assert.ok(localUsers.length >= 2, "persisted locally as native role:user messages");
+		assert.ok(localUsers.some((e) => JSON.stringify(e.message.content).includes("自动插话标记句子")));
+		assert.ok(p.manager.getEntries().every((e) => e.message?.customType === undefined || e.message.role !== "custom"), "no customType extension tag stored for interjections");
 		assert.ok(userMsgs.some((m) => textOf(m).includes("自动插话标记句子")), "interjection is a real role:user message on the HTTP request");
 		// Never two consecutive user messages, and interjection sits right after toolResult:
 		const roles = msgs.map((m) => m.role);
@@ -967,7 +972,7 @@ test("offline Pi SDK: rotate → compact when reached → continue", async (t) =
 		const rawMsgs = p.turns().at(-1).context.messages ?? p.turns().at(-1).context;
 		const nonCustomUsers = rawMsgs.filter((m) => m.role === "user").length;
 		assert.equal(nonCustomUsers, 1, "disabled -> still only 1 real user turn");
-		assert.ok(!rawMsgs.some((m) => m.customType === "session-rollover-interjection"), "no interjection entry recorded");
+		assert.equal(rawMsgs.filter((m) => m.role === "user").length, 1, "disabled -> no extra user entries");
 	});
 
 });
