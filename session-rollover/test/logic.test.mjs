@@ -1539,7 +1539,7 @@ test("interjection config defaults to enabled with 12~28 turns / 60K~130K tokens
 		assert.ok(DEFAULT_INTERJECTION_PROMPTS.length >= 30);
 		assert.equal(new Set(DEFAULT_INTERJECTION_PROMPTS).size, DEFAULT_INTERJECTION_PROMPTS.length, "no duplicate prompts");
 		for (const prompt of DEFAULT_INTERJECTION_PROMPTS) {
-			assert.ok(prompt.length >= 4 && prompt.length <= 60, `natural sentence length: ${prompt}`);
+			assert.ok(prompt.length >= 12 && prompt.length <= 50, `natural sentence length >=12 chars: ${prompt} (${prompt.length})`);
 			// Side-effect safety: no question marks, no extra testing/checking/file-reading chores,
 			// no hint that the model is stuck, and no early "report summary" trigger.
 			assert.doesNotMatch(prompt, /[?？]|测试|检查|扫一眼|确认结果|汇报|换个思路|反复试|顺手改|边界处理/u, `prompt must not steer task execution: ${prompt}`);
@@ -1595,7 +1595,7 @@ test("turn_end interjection only piggybacks on tool turns and yields to real hum
 	assert.ok(interjections.length >= 1 && interjections.length <= 2, `interjected ${interjections.length} times within default range (12~28 turn, 60~130K token)`);
 	for (const s of interjections) {
 		assert.equal(typeof s.content, "string", "sent via sendUserMessage as a plain user message");
-		assert.ok(s.content.length >= 4);
+		assert.ok(s.content.length >= 12);
 		assert.equal(s.options.deliverAs, "steer", "injected via steering queue so it piggybacks on next LLM call");
 		assert.equal(s.options.expandPromptTemplates, false);
 	}
