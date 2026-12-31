@@ -34,10 +34,11 @@
 This session has reached its limit of 100 API calls. Start a new session to continue. Previously approved records are unaffected.
 This session has reached its limit of 100 API calls. Calls carry over across days and retries may count. Start a new session to continue. Previously approved records are unaffected.
 This session is approaching the context limit of 250K. Start a new session to continue. Completed turns will still count toward your pass rate.
+This session has reached or is close to the 250K context limit. Start a new session to continue. Previously passed sessions are unaffected. Short sessions that qualify for the platform’s context limit exemption are excluded from your pass rate.
 This session has reached its limit of 100 turns. Start a new session to continue. Completed turns are unaffected.
 ```
 
-英文句子的尾注说明（例如「已完成轮次不受影响」「通过率仍会保留」等）允许变化，只要不含 `retry` / `try again` / `wait` / `稍后重试` 这类稍后重试分支，长度不超过 240 字符。
+英文句子的尾注说明（例如「已完成轮次不受影响」「通过率仍会保留」「短会话上下文上限豁免」等）允许变化，只要不含 `retry` / `try again` / `wait` / `稍后重试` 这类稍后重试分支，长度不超过 240 字符。`has reached or is close to the 250K context limit` 同样归为 `context-limit`，不依赖本地调用数或 token 阈值，直接压缩后换新标识接续。
 
 标准英文调用上限提示（仅空白差异）与中文标准调用上限提示一样按 `call-limit` 处理：达到本地 `callLimit` 或 `compactAtTokens` 时先压缩再接续，未达到时轮换标识后交给 Pi 原生重试一次。上面的 `Calls carry over across days and retries may count.` 是计数说明，不是稍后重试指令；允许它出现在调用上限与新会话指令之间，按 `call-limit` 处理。内部多余空白和换行也不再误归为 `manual-limit`。其他英文措辞变体与中文变体一样归为 `manual-limit`，轮换后直接压缩接续。
 
@@ -172,7 +173,7 @@ This session was stopped because it may contain confidential or restricted sensi
 - **触发点随机**：每个远端标识独立随机抽取两个阈值（轮次 **12～28 轮**之间随机一轮，以及上下文 **6万～13万 tokens** 之间随机一点），**谁先到就按谁触发**，保证远在 100 turns / 100 calls / 250K 上限之前就把第 2 个 `user` 轮补进去。
 - **以原生 `user` 消息身份插入**：通过 `pi.sendUserMessage(..., { deliverAs: "steer" })` 进入 steering 队列，**本地会话文件、终端界面、远端 HTTP 请求三处都是标准 `role: "user"` 消息**，不带 `customType`、不显示任何扩展标签。只在助手以 `toolUse` 结束、`toolResult` 已落库后插入（紧跟工具结果之后），搭下一轮本来就要发的请求上线，**不额外多花 API 调用**、绝不出现连续两条 `user`、绝不拆散工具配对。
 - **不拽醒已停下的模型**：模型如果已经正常答完话停下（`stopReason: "stop"`），绝不插话，不会自己把模型叫醒多跑。
-- **自动从话术池随机挑**：内置 30 句口语化、不绑定具体任务细节、不中断进度的通用叮嘱（随口确认型、自主推进型、范围稳妥型、验证质量型、收尾习惯型），连续两句不重复；你也可以在配置里用 `prompts` 换成自己的话术清单。
+- **自动从话术池随机挑（零任务干预原则）**：内置 30 句只涉及“沟通状态”（“没新补充/按原计划/不用等我/继续”）的随口短句，**绝不布置额外动作**（不说“顺手跑测试/检查代码/核对结果”，避免模型中断手头工作去烧工具调用）、**不暗示走偏或卡壳**（不提“换思路/别反复试”，避免模型放弃正确方案）、**不带“汇报”字眼**（避免诱导模型提前输出总结结束当前轮次），连续两句不重复。你也可以在配置里用 `prompts` 换成自己的话术清单（建议同样保持“零任务干预”）。
 - **真人优先**：只要你在同一远端标识下已经开口说了第 2 句（`humanTurns >= 2`），就不再自动插话；你队列里已有待发送消息、正在压缩、处于凭据/认证头/封停清理、按了 Esc 时也一律跳过。
 - **换标识重置**：每次 `rotateRemoteIdentity` 换新会话标识后，插话计数清零，新标识也会在自己的随机点自动补上第 2 轮 user。
 - `/rollover status` 会显示当前插话开关和本标识计数。

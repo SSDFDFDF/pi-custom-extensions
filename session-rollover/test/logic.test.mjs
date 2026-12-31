@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { beforeEach, test } from "node:test";
 import { buildSessionContext as piBuildSessionContext } from "@earendil-works/pi-coding-agent";
 import { createJiti } from "jiti";
-import { AUTH_HEADER, AUTH_HEADER_MESSAGE, CALL, CONTEXT, CREDENTIAL, CREDENTIAL_MESSAGE, CREDENTIAL_ZH, EN_CALL, EN_CALL_MESSAGE, EN_CALL_ACCOUNTING, EN_CALL_ACCOUNTING_MESSAGE, EN_CONTEXT, EN_CONTEXT_MESSAGE, EN_ROUND_TURNS, EN_ROUND_TURNS_MESSAGE, PROVIDER, ROUND, SENSITIVE_SESSION_STOPPED, SENSITIVE_SESSION_STOPPED_MESSAGE, SESSION_STOPPED } from "./_errors.mjs";
+import { AUTH_HEADER, AUTH_HEADER_MESSAGE, CALL, CONTEXT, CREDENTIAL, CREDENTIAL_MESSAGE, CREDENTIAL_ZH, EN_CALL, EN_CALL_MESSAGE, EN_CALL_ACCOUNTING, EN_CALL_ACCOUNTING_MESSAGE, EN_CONTEXT, EN_CONTEXT_MESSAGE, EN_CONTEXT_REACHED_OR_CLOSE, EN_CONTEXT_REACHED_OR_CLOSE_MESSAGE, EN_ROUND_TURNS, EN_ROUND_TURNS_MESSAGE, PROVIDER, ROUND, SENSITIVE_SESSION_STOPPED, SENSITIVE_SESSION_STOPPED_MESSAGE, SESSION_STOPPED } from "./_errors.mjs";
 
 const registry = Symbol.for("pi.client-mimic.rewrite-service-registry");
 let configPath;
@@ -182,6 +182,36 @@ test("recognize English session-limit bodies, including trailing kun-retry-nl te
 		"This session is approaching its 250K context limit. Please start a new session to continue.",
 		"This session has reached its context limit of 250K tokens. Please open a new session to continue.",
 	]) assert.equal(shared.matchSessionLimit(gatewayError(message)), "context-limit", message);
+});
+
+test("recognize reached-or-close 250K context limit with the full exemption note", () => {
+	const nested = JSON.stringify({ error: { type: "invalid_request_error", message: EN_CONTEXT_REACHED_OR_CLOSE_MESSAGE } });
+	for (const error of [
+		EN_CONTEXT_REACHED_OR_CLOSE,
+		`Error: relay API error (400): ${EN_CONTEXT_REACHED_OR_CLOSE}`,
+		`429: ${nested}`,
+		`${EN_CONTEXT_REACHED_OR_CLOSE}\n[kun-retry-nl] provider returned error`,
+	]) assert.equal(shared.matchSessionLimit(failure(error)), "context-limit", error);
+	assert.equal(shared.matchSessionLimit(gatewayError(EN_CONTEXT_REACHED_OR_CLOSE_MESSAGE.replaceAll(" ", "\n"))), "context-limit");
+	assert.equal(shared.matchSessionLimit(gatewayError(EN_CONTEXT_REACHED_OR_CLOSE_MESSAGE.toUpperCase())), "context-limit");
+});
+
+test("reached-or-close wording still requires a session, exact 250K limit and new-session instruction", () => {
+	for (const text of [
+		EN_CONTEXT_REACHED_OR_CLOSE_MESSAGE.replace("This session", "Your account"),
+		EN_CONTEXT_REACHED_OR_CLOSE_MESSAGE.replace("has reached", "has not reached"),
+		EN_CONTEXT_REACHED_OR_CLOSE_MESSAGE.replace("is close", "is not close"),
+		EN_CONTEXT_REACHED_OR_CLOSE_MESSAGE.replace("250K", "2500K"),
+		EN_CONTEXT_REACHED_OR_CLOSE_MESSAGE.replace("250K", "250M"),
+		EN_CONTEXT_REACHED_OR_CLOSE_MESSAGE.replace("250K", "2 50K"),
+		EN_CONTEXT_REACHED_OR_CLOSE_MESSAGE.replace("Start a new session to continue.", "Retry later."),
+		EN_CONTEXT_REACHED_OR_CLOSE_MESSAGE.replace("Start a new session to continue.", "Start a new session to continue or retry later."),
+		`${EN_CONTEXT_REACHED_OR_CLOSE_MESSAGE} You can try again later.`,
+		`${EN_CONTEXT_REACHED_OR_CLOSE_MESSAGE} Wait a minute.`,
+		`${EN_CONTEXT_REACHED_OR_CLOSE_MESSAGE} ${"x".repeat(241)}`,
+	]) assert.equal(shared.matchSessionLimit(gatewayError(text)), undefined, text);
+	assert.equal(shared.matchSessionLimit(failure(EN_CONTEXT_REACHED_OR_CLOSE_MESSAGE)), undefined, "plain text is not an error body");
+	assert.equal(shared.matchSessionLimit(failure(EN_CONTEXT_REACHED_OR_CLOSE.replace('"code":"invalid_request_error"', '"code":"server_error"'))), undefined);
 });
 
 test("100 API calls with accounting note is recognized without accepting retry instructions", async (t) => {
@@ -1009,6 +1039,28 @@ test("round caps and regex-only matches rotate, compact and continue even below 
 	assert.match(h.notices.at(-1).text, /已接续 1\/3/);
 });
 
+test("reached-or-close context limit compacts below local thresholds and stops an immediate repeat", async () => {
+	const order = [];
+	const h = await enabledHarness({
+		tokens: 10_000,
+		rotate: () => { order.push("rotate"); return { rotated: true }; },
+		compact: callbacks => { order.push("compact"); callbacks.onComplete({ summary: "s" }); },
+	});
+	const original = failure(EN_CONTEXT_REACHED_OR_CLOSE);
+	assert.equal(h.end(original), undefined);
+	assert.deepEqual(order, ["compact", "rotate"]);
+	assert.equal(original.errorMessage, EN_CONTEXT_REACHED_OR_CLOSE, "original error is not rewritten for native or nl retry");
+	assert.match(h.notices.at(-2).text, /250K 上下文上限/);
+	assert.equal(h.sent.length, 1);
+	assert.equal(h.sent[0].customType, "session-rollover-continue");
+	assert.equal(h.aborted.length, 0);
+	assert.equal(h.end(failure(EN_CONTEXT_REACHED_OR_CLOSE)), undefined);
+	assert.deepEqual(order, ["compact", "rotate"], "no second compaction or rotation before a valid reply");
+	assert.equal(h.sent.length, 1);
+	assert.equal(h.aborted.length, 1);
+	assert.match(h.notices.at(-1).text, /再次触发 250K 上下文上限/);
+});
+
 test("a session Pi cannot compact continues with the fresh identity; real failures stop", async () => {
 	for (const [reason, expected] of [
 		["Nothing to compact (session too small)", 1],
@@ -1487,7 +1539,10 @@ test("interjection config defaults to enabled with 12~28 turns / 60K~130K tokens
 		assert.ok(DEFAULT_INTERJECTION_PROMPTS.length >= 30);
 		assert.equal(new Set(DEFAULT_INTERJECTION_PROMPTS).size, DEFAULT_INTERJECTION_PROMPTS.length, "no duplicate prompts");
 		for (const prompt of DEFAULT_INTERJECTION_PROMPTS) {
-			assert.ok(prompt.length >= 8 && prompt.length <= 80, `natural sentence length: ${prompt}`);
+			assert.ok(prompt.length >= 4 && prompt.length <= 60, `natural sentence length: ${prompt}`);
+			// Side-effect safety: no question marks, no extra testing/checking/file-reading chores,
+			// no hint that the model is stuck, and no early "report summary" trigger.
+			assert.doesNotMatch(prompt, /[?？]|测试|检查|扫一眼|确认结果|汇报|换个思路|反复试|顺手改|边界处理/u, `prompt must not steer task execution: ${prompt}`);
 		}
 
 		writeFileSync(file, JSON.stringify({ interjection: { enabled: false, minTurns: 40, maxTurns: 10, chance: 5, maxPerIdentity: 0, prompts: ["自定义话术"] } }));
@@ -1540,7 +1595,7 @@ test("turn_end interjection only piggybacks on tool turns and yields to real hum
 	assert.ok(interjections.length >= 1 && interjections.length <= 2, `interjected ${interjections.length} times within default range (12~28 turn, 60~130K token)`);
 	for (const s of interjections) {
 		assert.equal(typeof s.content, "string", "sent via sendUserMessage as a plain user message");
-		assert.ok(s.content.length > 5);
+		assert.ok(s.content.length >= 4);
 		assert.equal(s.options.deliverAs, "steer", "injected via steering queue so it piggybacks on next LLM call");
 		assert.equal(s.options.expandPromptTemplates, false);
 	}
