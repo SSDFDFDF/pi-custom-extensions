@@ -20,7 +20,16 @@ import {
 import { dirname, join } from "node:path";
 import { readFileSync, writeFileSync, mkdirSync, renameSync } from "node:fs";
 import { randomUUID } from "node:crypto";
-import { DEFAULT_CONFIG, loadConfig, resolveConfigPath, saveGlobal } from "./config.ts";
+import {
+	DEFAULT_CONFIG,
+	loadConfig,
+	resolveConfigPath,
+	saveGlobal,
+	advanceInterjectionPlan,
+	pickInterjectionPrompt,
+	rollInterjectionPlan,
+	type InterjectionPlan,
+} from "./config.ts";
 import {
 	packCompactedHistoryToFile,
 	prepareSummaryOnlyCompaction,
@@ -91,7 +100,19 @@ interface SessionState {
 	omitToolResults: boolean;
 	/** 上次成功显示的页脚，避免每轮重复刷新。 */
 	footer?: string;
+	/** 当前远端标识下真人发送的用户消息轮数（换标识清零）。 */
+	humanTurns: number;
+	/** 当前远端标识下已自动插入的用户补充次数。 */
+	interjections: number;
+	/** 当前随机计划周期内观察到的工具轮数。 */
+	interjectionTurns: number;
+	/** 当前远端标识的随机插话触发计划。 */
+	interjectionPlan?: InterjectionPlan;
+	/** 是否曾经插过话（避免同一句话连续出现）。 */
+	lastInterjection?: string;
 }
+
+const INTERJECTION_CUSTOM_TYPE = "session-rollover-interjection";
 
 function normalizeArgs(args: string): string {
 	return args.trimStart().toLowerCase().replace(/\s+/g, " ");
@@ -152,6 +173,7 @@ export default function sessionRollover(pi: ExtensionAPI): void {
 	}
 
 	function setMode(manager: object, mode: SessionMode): SessionState {
+
 		if (mode === "off") setAuthHeaderRecovery(manager, false);
 		const previous = states.get(manager);
 		if (previous?.mode === mode) return previous;
@@ -175,6 +197,11 @@ export default function sessionRollover(pi: ExtensionAPI): void {
 				omitToolResultIds: new Set(previous?.omitToolResultIds ?? []),
 				omitToolResults: previous?.omitToolResults ?? false,
 				footer: previous?.footer,
+				humanTurns: 0,
+				interjections: 0,
+				interjectionTurns: 0,
+				interjectionPlan: undefined,
+				lastInterjection: undefined,
 			};
 			states.set(manager, state);
 		}
@@ -252,6 +279,13 @@ export default function sessionRollover(pi: ExtensionAPI): void {
 		return retryResult(message, state);
 	}
 
+	function resetInterjection(state: SessionState): void {
+		state.humanTurns = 0;
+		state.interjections = 0;
+		state.interjectionTurns = 0;
+		state.interjectionPlan = undefined;
+	}
+
 	function referenceIndexPath(ctx: ExtensionContext): string {
 		const dir = join(dirname(configPath), "session-rollover-refs");
 		const safe = ctx.sessionManager.getSessionId().replace(/[^A-Za-z0-9_-]/gu, "").slice(0, 40) || "session";
@@ -305,6 +339,7 @@ export default function sessionRollover(pi: ExtensionAPI): void {
 				return stop(ctx, `压缩已完成但无法更换远端会话标识：${rotation.reason}`);
 			}
 			state.calls = 0;
+			resetInterjection(state);
 			// Keep pendingRecovery bound to the limit that triggered compaction so an
 			// immediate repeat before any valid reply stops instead of re-compacting.
 			state.pendingRecovery = limit;
@@ -337,6 +372,62 @@ export default function sessionRollover(pi: ExtensionAPI): void {
 		refresh(ctx);
 	});
 
+	// Mid-run random interjection: ensure a long single-prompt run does not hit the
+	// gateway session limit while still showing only 1 user turn on the server.
+	// Fires ONLY on complete tool-call turns (stopReason === "toolUse") right before
+	// the next LLM request, so:
+	//   - toolCall/toolResult pairing is never broken;
+	//   - the injected message follows a toolResult (never user->user back-to-back);
+	//   - it rides along on the next API call the loop is making anyway (0 extra calls).
+	pi.on("turn_end", (event, ctx) => {
+		const state = states.get(ctx.sessionManager);
+		if (!state || state.mode === "off") return undefined;
+		const msg = event.message as { role?: string; stopReason?: string };
+		if (msg.role !== "assistant") return undefined;
+		state.interjectionTurns += 1;
+		// Only piggyback on complete tool-call turns: toolResults are already persisted,
+		// and the loop is about to send another request anyway.
+		if (msg.stopReason !== "toolUse") return undefined;
+		const cfg = config.interjection;
+		if (!cfg.enabled || cfg.maxPerIdentity <= 0) return undefined;
+		if (state.compacting || state.redactContext || state.omitToolResults || state.excludeAuthHeaders || isAuthHeaderRecovery(ctx.sessionManager)) {
+			return undefined;
+		}
+		if (state.humanTurns >= 2 || state.interjections >= cfg.maxPerIdentity) return undefined;
+		try {
+			if (ctx.hasPendingMessages() || ctx.signal?.aborted) return undefined;
+		} catch {
+			return undefined;
+		}
+
+		if (!state.interjectionPlan) state.interjectionPlan = rollInterjectionPlan(cfg);
+		const plan = state.interjectionPlan;
+		const tokens = contextTokens(ctx) ?? 0;
+		const turnHit = state.interjectionTurns >= plan.targetTurns;
+		const tokenHit = tokens >= plan.targetTokens;
+		if (!turnHit && !tokenHit) return undefined;
+
+		if (Math.random() >= cfg.chance) {
+			advanceInterjectionPlan(plan, cfg);
+			return undefined;
+		}
+		const text = pickInterjectionPrompt(cfg, state.lastInterjection);
+		state.lastInterjection = text;
+		state.interjections += 1;
+		const hitMode = turnHit ? "turns" : "tokens";
+		advanceInterjectionPlan(plan, cfg);
+		try {
+			pi.sendMessage(
+				{ customType: INTERJECTION_CUSTOM_TYPE, content: text, display: true },
+				{ deliverAs: "steer", triggerTurn: true },
+			);
+			notify(ctx, `已自动插一句用户补充（按${hitMode === "turns" ? "轮次" : "token"}随机点触发；本标识第 ${state.interjections}/${cfg.maxPerIdentity} 句），避免远端会话只有 1 轮 user。`);
+		} catch {
+			/* Optional protection: never break the agent loop. */
+		}
+		return undefined;
+	});
+
 	pi.on("session_shutdown", (_event, ctx) => {
 		// Publish the off state first: a manager reused by a replacement session
 		// must not keep kun-retry's guard from the previous owner.
@@ -366,6 +457,11 @@ export default function sessionRollover(pi: ExtensionAPI): void {
 	});
 
 	pi.on("session_compact", (event, ctx) => {
+		const compactState = states.get(ctx.sessionManager);
+		if (compactState) {
+			compactState.interjectionTurns = 0;
+			compactState.interjectionPlan = undefined;
+		}
 		const state = states.get(ctx.sessionManager);
 		if (!state || state.mode === "off") return;
 		const entry = event.compactionEntry as { summary?: string; id?: string };
@@ -393,6 +489,9 @@ export default function sessionRollover(pi: ExtensionAPI): void {
 		state.omitToolResultIds = new Set();
 		state.omitToolResults = false;
 		state.summaryOnlyCompaction = false;
+		// Count real human turns on this remote identity; once >=2 exist on the server,
+		// there is no need to inject automatic user supplements.
+		state.humanTurns += 1;
 		clearRecoveryOutcome(state);
 		if (!state.continuations) return;
 		state.continuations = 0;
@@ -507,6 +606,7 @@ export default function sessionRollover(pi: ExtensionAPI): void {
 			}
 			const rotation = rotateRemoteIdentity(manager);
 			if (!rotation.rotated) return stop(ctx, `会话被网关停止且无法更换远端会话标识：${rotation.reason}`, "error");
+			resetInterjection(state);
 			const attempt = state.recoveryAttempts + 1;
 			// Compute exclusions against the last clean (pre-omission) context snapshot.
 			const omitted = omitToolResultsForAttempt(state.outboundContext ?? [], attempt, state.omitToolResultIds);
@@ -536,6 +636,7 @@ export default function sessionRollover(pi: ExtensionAPI): void {
 			const rotation = rotateRemoteIdentity(manager);
 			if (!rotation.rotated) return stop(ctx, `无法更换远端会话标识：${rotation.reason}`, "error");
 			state.calls = 0;
+			resetInterjection(state);
 		}
 		state.continuations += 1;
 		state.recoveryAttempts += 1;
@@ -544,7 +645,7 @@ export default function sessionRollover(pi: ExtensionAPI): void {
 		const detail = `${LIMIT_LABEL[limit]}；本次恢复第 ${state.recoveryAttempts}/${config.maxContinuations} 次，本请求累计 ${state.continuations} 次；切换前成功调用 ${callsBeforeRotation} 次，上下文 ${tokens ?? "未知"} tokens`;
 
 		if (shouldCompact) {
-			// Compact first (summary-only), then rotate to the fresh remote identity.
+			// Compaction will rotate identity on success and reset interjection state there.
 			notify(ctx, `命中 ${detail}：先整理摘要并打包前序记录，完成后更换全新远端会话标识继续。`);
 			return compactAndContinue(ctx, state, limit);
 		}
@@ -597,6 +698,7 @@ export default function sessionRollover(pi: ExtensionAPI): void {
 					`本次请求累计接续 ${state.continuations} 次；当前恢复已接续 ${state.recoveryAttempts}/${config.maxContinuations} 次；接续后连续被拒 ${state.consecutiveRejections} 次`,
 					`当前标识成功调用 ${state.calls}/${config.callLimit} 次`,
 					`当前上下文 ${tokens ?? "未知"} tokens，压缩阈值 ${config.compactAtTokens}`,
+					`防单轮插话：${config.interjection.enabled ? "开启" : "关闭"}（本标识自动插话 ${state.interjections}/${config.interjection.maxPerIdentity} 句，真人 user ${state.humanTurns} 轮）`,
 					...(state.stopReason ? [`停止原因：${state.stopReason}`] : []),
 				].join("\n"),
 				"info",

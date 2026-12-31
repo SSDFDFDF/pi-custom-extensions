@@ -923,4 +923,51 @@ test("offline Pi SDK: rotate → compact when reached → continue", async (t) =
 		assert.equal(allowed, undefined, "allowed again after rollover off");
 	});
 
+
+	await t.test("random interjection adds a real user turn mid-run (after toolResult, no back-to-back user) without waking an idle model", async (st) => {
+		// Target turn 3..3 so it fires deterministically on the 3rd tool turn; keep token mode out via tiny maxTokens? We override chance=1 and min=max turns=3.
+		config(guard, { globalEnabled: true, interjection: { enabled: true, minTurns: 3, maxTurns: 3, minTokens: 10_000_000, maxTokens: 10_000_000, chance: 1, maxPerIdentity: 1, prompts: ["自动插话标记句子"] } });
+		st.after(() => config(guard, {}));
+		const p = await open(st, sdk, [guard], { progressTools: true });
+		// Only ONE real user prompt from the human; 12 tool turns follow.
+		for (let i = 0; i < 12; i++) p.failures.push({ toolUse: true });
+		await p.prompt("唯一一次真人输入：帮我连续处理这些事");
+
+		// All 13 turns run inside one run without needing another human prompt.
+		await until(() => p.session.isIdle && p.turns().length >= 13, "12 tool calls + final answer");
+		const last = p.turns().at(-1);
+		const rawMsgs = last.context.messages ?? last.context;
+		// Pi's convertToLlm is what turns session AgentMessages into the LLM-visible messages.
+		const msgs = (await createJiti(import.meta.url).import("@earendil-works/pi-coding-agent")).convertToLlm
+			? (await createJiti(import.meta.url).import("@earendil-works/pi-coding-agent")).convertToLlm(rawMsgs)
+			: rawMsgs.map(m => m.role === "custom" ? { role: "user", content: typeof m.content === "string" ? [{ type: "text", text: m.content }] : m.content, timestamp: m.timestamp } : m);
+		const userMsgs = msgs.filter((m) => m.role === "user");
+		const textOf = (m) => typeof m.content === "string" ? m.content : (m.content || []).map(c => c.text ?? "").join("");
+		assert.ok(userMsgs.length >= 2, `expected >=2 user turns on the wire, got ${userMsgs.length}`);
+		assert.ok(userMsgs.some((m) => textOf(m).includes("自动插话标记句子")), "interjection is a real role:user message on the HTTP request");
+		// Never two consecutive user messages, and interjection sits right after toolResult:
+		const roles = msgs.map((m) => m.role);
+		for (let i = 1; i < roles.length; i++) {
+			assert.ok(!(roles[i] === "user" && roles[i - 1] === "user"), `no consecutive user messages: ${JSON.stringify(roles)}`);
+		}
+		const idx = msgs.findIndex((m) => textOf(m).includes("自动插话标记句子"));
+		assert.equal(msgs[idx - 1]?.role, "toolResult", "interjection sits immediately after toolResult");
+		// Exactly maxPerIdentity interjections happened (1), and it stopped on its own after final stop message:
+		assert.equal(userMsgs.filter((m) => textOf(m).includes("自动插话标记句子")).length, 1, "respects maxPerIdentity");
+		assert.equal(p.answers().at(-1).stopReason, "stop", "final assistant stop ends cleanly");
+	});
+
+	await t.test("no interjection when human already sent a second message or interjection disabled", async (st) => {
+		config(guard, { globalEnabled: true, interjection: { enabled: false } });
+		st.after(() => config(guard, {}));
+		const p = await open(st, sdk, [guard], { progressTools: true });
+		for (let i = 0; i < 20; i++) p.failures.push({ toolUse: true });
+		await p.prompt("任务开始");
+		await until(() => p.session.isIdle && p.turns().length >= 21, "run without interjection");
+		const rawMsgs = p.turns().at(-1).context.messages ?? p.turns().at(-1).context;
+		const nonCustomUsers = rawMsgs.filter((m) => m.role === "user").length;
+		assert.equal(nonCustomUsers, 1, "disabled -> still only 1 real user turn");
+		assert.ok(!rawMsgs.some((m) => m.customType === "session-rollover-interjection"), "no interjection entry recorded");
+	});
+
 });

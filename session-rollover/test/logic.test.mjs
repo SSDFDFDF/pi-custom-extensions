@@ -760,6 +760,7 @@ function harness({
 			notify: (text, level) => notices.push({ text, level }),
 			setStatus: (key, text) => statuses.push({ key, text }),
 		},
+		hasPendingMessages: () => false,
 		getContextUsage: () => ({ tokens, contextWindow: 272_000, percent: 1 }),
 		abort() { aborted.push(true); },
 		compact,
@@ -1410,4 +1411,88 @@ test("internal continuation marker is stripped from outbound context so only one
 	assert.equal(out[0].role, "user");
 	assert.ok(out[0].content[0].text.includes("前序任务摘要内容"));
 	assert.doesNotMatch(JSON.stringify(out), /session-rollover-continue/);
+});
+
+
+test("interjection config defaults to enabled with 12~28 turns / 60K~130K tokens and clamps invalid values", async () => {
+	const { loadConfig, DEFAULT_INTERJECTION_PROMPTS, rollInterjectionPlan, pickInterjectionPrompt } = await jiti.import("../config.ts");
+	const dir = mkdtempSync(join(tmpdir(), "ij-cfg-"));
+	try {
+		const file = join(dir, "session-rollover.config.json");
+		writeFileSync(file, "{}");
+		const d = loadConfig(file).interjection;
+		assert.equal(d.enabled, true);
+		assert.equal(d.minTurns, 12);
+		assert.equal(d.maxTurns, 28);
+		assert.equal(d.chance, 1);
+		assert.equal(d.maxPerIdentity, 2);
+		assert.ok(DEFAULT_INTERJECTION_PROMPTS.length >= 8);
+
+		writeFileSync(file, JSON.stringify({ interjection: { enabled: false, minTurns: 40, maxTurns: 10, chance: 5, maxPerIdentity: 0, prompts: ["自定义话术"] } }));
+		const c = loadConfig(file).interjection;
+		assert.equal(c.enabled, false);
+		assert.equal(c.maxTurns, 40, "maxTurns clamped >= minTurns");
+		assert.equal(c.chance, 1, "invalid chance falls back to default");
+		assert.equal(c.maxPerIdentity, 0, "maxPerIdentity=0 disables interjection");
+
+		for (let i = 0; i < 20; i++) {
+			const plan = rollInterjectionPlan(d);
+			assert.ok(plan.targetTurns >= 12 && plan.targetTurns <= 28);
+			assert.ok(plan.targetTokens >= 60_000 && plan.targetTokens <= 130_000);
+		}
+		const picked = pickInterjectionPrompt({ ...d, prompts: ["A", "B"] }, "A");
+		assert.equal(picked, "B", "avoids repeating the same prompt back-to-back");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("turn_end interjection only piggybacks on tool turns and yields to real human turns or pending input", async () => {
+	const h = await enabledHarness({ rotate: () => ({ rotated: true }) });
+	const turnEnd = h.hooks.get("turn_end");
+	assert.equal(typeof turnEnd, "function", "turn_end hook registered");
+
+	// Non-tool turn (stopReason stop) never triggers interjection even if turn target is 1.
+	h.hooks.get("input")({ source: "interactive", text: "第一句真人输入" }, h.ctx);
+	h.ctx.sessionManager.getBranch = () => [];
+	const sentBefore = h.sent.length;
+	turnEnd({ message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "done" }] } }, h.ctx);
+	assert.equal(h.sent.length, sentBefore, "never interjects on a natural stop turn");
+
+	// Aborted signal -> skip without throwing.
+	turnEnd({ message: { role: "assistant", stopReason: "toolUse" } }, { ...h.ctx, signal: { aborted: true } });
+	assert.equal(h.sent.length, sentBefore);
+
+	// User has pending messages queued -> skip.
+	turnEnd({ message: { role: "assistant", stopReason: "toolUse" } }, { ...h.ctx, hasPendingMessages: () => true });
+	assert.equal(h.sent.length, sentBefore);
+
+	// Force turn target = 1 via deterministic plan on state by turning twice with maxPerIdentity reached?
+	// Easier: run enough tool turns (<= 28) to cross default turn window with chance = 1.
+	let injected = 0;
+	const messagesBefore = h.sent.length;
+	for (let i = 0; i < 35; i++) {
+		turnEnd({ message: { role: "assistant", stopReason: "toolUse" } }, h.ctx);
+	}
+	const interjections = h.sent.slice(messagesBefore);
+	assert.ok(interjections.length >= 1 && interjections.length <= 2, `interjected ${interjections.length} times within default range (12~28 turn, 60~130K token)`);
+	for (const s of interjections) {
+		assert.equal(s.message.customType, "session-rollover-interjection");
+		assert.equal(s.options.deliverAs, "steer", "injected via steering queue so it piggybacks on next LLM call");
+		assert.ok(typeof s.message.content === "string" && s.message.content.length > 5);
+	}
+
+	// A second REAL human input on this identity stops further interjections.
+	h.hooks.get("input")({ source: "interactive", text: "第二句真人输入" }, h.ctx);
+	const afterHuman2 = h.sent.length;
+	for (let i = 0; i < 40; i++) {
+		turnEnd({ message: { role: "assistant", stopReason: "toolUse" } }, h.ctx);
+	}
+	assert.equal(h.sent.length, afterHuman2, "no auto interjection after human already has >=2 user turns");
+});
+
+test("/rollover status reports interjection state", async () => {
+	const h = await enabledHarness();
+	await h.command("status");
+	assert.ok(h.notices.some(n => n.text.includes("防单轮插话：开启")), "status shows interjection line");
 });
