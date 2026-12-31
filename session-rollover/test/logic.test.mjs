@@ -1426,7 +1426,11 @@ test("interjection config defaults to enabled with 12~28 turns / 60K~130K tokens
 		assert.equal(d.maxTurns, 28);
 		assert.equal(d.chance, 1);
 		assert.equal(d.maxPerIdentity, 2);
-		assert.ok(DEFAULT_INTERJECTION_PROMPTS.length >= 8);
+		assert.ok(DEFAULT_INTERJECTION_PROMPTS.length >= 30);
+		assert.equal(new Set(DEFAULT_INTERJECTION_PROMPTS).size, DEFAULT_INTERJECTION_PROMPTS.length, "no duplicate prompts");
+		for (const prompt of DEFAULT_INTERJECTION_PROMPTS) {
+			assert.ok(prompt.length >= 8 && prompt.length <= 80, `natural sentence length: ${prompt}`);
+		}
 
 		writeFileSync(file, JSON.stringify({ interjection: { enabled: false, minTurns: 40, maxTurns: 10, chance: 5, maxPerIdentity: 0, prompts: ["自定义话术"] } }));
 		const c = loadConfig(file).interjection;
