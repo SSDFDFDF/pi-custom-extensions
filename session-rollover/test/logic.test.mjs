@@ -1532,10 +1532,10 @@ test("interjection config defaults to enabled with 12~28 turns / 60K~130K tokens
 		writeFileSync(file, "{}");
 		const d = loadConfig(file).interjection;
 		assert.equal(d.enabled, true);
-		assert.equal(d.minTurns, 35);
-		assert.equal(d.maxTurns, 60);
-		assert.equal(d.minTokens, 150_000);
-		assert.equal(d.maxTokens, 210_000);
+		assert.equal(d.minTurns, 10);
+		assert.equal(d.maxTurns, 20);
+		assert.equal(d.minTokens, 100_000);
+		assert.equal(d.maxTokens, 160_000);
 		assert.equal(d.chance, 1);
 		assert.equal(d.maxPerIdentity, 1);
 		assert.ok(DEFAULT_INTERJECTION_PROMPTS.length === 50, "50 built-in interjection prompts");
@@ -1556,8 +1556,8 @@ test("interjection config defaults to enabled with 12~28 turns / 60K~130K tokens
 
 		for (let i = 0; i < 20; i++) {
 			const plan = rollInterjectionPlan(d);
-			assert.ok(plan.targetTurns >= 35 && plan.targetTurns <= 60);
-			assert.ok(plan.targetTokens >= 150_000 && plan.targetTokens <= 210_000);
+			assert.ok(plan.targetTurns >= 10 && plan.targetTurns <= 20);
+			assert.ok(plan.targetTokens >= 100_000 && plan.targetTokens <= 160_000);
 		}
 		const picked = pickInterjectionPrompt({ ...d, prompts: ["A", "B"] }, "A");
 		assert.equal(picked, "B", "avoids repeating the same prompt back-to-back");
