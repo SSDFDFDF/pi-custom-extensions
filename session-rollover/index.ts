@@ -48,7 +48,7 @@ const NOTHING_TO_COMPACT = /^(?:Nothing to compact|Already compacted)/;
 const LIMIT_LABEL: Record<SessionLimitKind, string> = {
 	"call-limit": "100 次调用上限",
 	"context-limit": "250K 上下文上限",
-	"round-limit": "100 轮上限",
+	"round-limit": "会话轮次上限",
 	"manual-limit": "会话上限",
 	"credential-block": "密钥/凭据拦截",
 	"session-stopped": "网关停止会话",
@@ -121,6 +121,7 @@ interface SessionState {
 	backfillTimer?: ReturnType<typeof setTimeout>;
 	/** 上次收尾用的补齐话术（避免重复）。 */
 	lastBackfillPrompt?: string;
+	backfillGoal?: { targetUsers: number; targetAssistants: number; golden: boolean };
 }
 
 
@@ -445,32 +446,18 @@ export default function sessionRollover(pi: ExtensionAPI): void {
 	function countWireTurns(manager: ExtensionContext["sessionManager"]): { users: number; assistants: number; lastAssistantText: boolean } {
 		const branch = manager.getBranch();
 		const messages = branch.length ? buildSessionContext(branch).messages : [];
-		const converted = convertToLlm(messages as never[]) as Array<{ role?: string; content?: unknown }>;
-		let users = 0;
-		let assistants = 0;
-		let lastRole = "";
-		let lastHasText = false;
-		for (const m of converted) {
-			if (m.role === "system") continue;
-			if (m.role === "user") {
-				users += 1;
-				lastRole = "user";
-				lastHasText = false;
-			} else if (m.role === "assistant") {
-				lastRole = "assistant";
-				const content = m.content;
-				// Gateway Responses conversion emits role:"assistant" only for text blocks
-				// (toolCalls become function_call items without role).
-				lastHasText = Array.isArray(content)
-					? content.some(b => b && typeof b === "object" && (b as { type?: string; text?: string }).type === "text" && String((b as { text?: string }).text ?? "").trim().length > 0)
-					: typeof content === "string" && content.trim().length > 0;
-				if (lastHasText) assistants += 1;
-			} else if (m.role === "toolResult") {
-				lastRole = "toolResult";
-				lastHasText = false;
-			}
+		const converted = convertToLlm(messages as never[]) as Array<{ role?: string }>;
+		const users = converted.filter((m) => m.role === "user").length;
+		// Gateway counts an assistant turn per assistant step (including tool use:
+		// "Tool use can add turns"). In the local session, each assistant message
+		// after compaction is one assistant step.
+		const assistants = messages.filter((m) => m.role === "assistant").length;
+		const last = messages[messages.length - 1];
+		let lastAssistantText = false;
+		if (last && last.role === "assistant" && Array.isArray(last.content)) {
+			lastAssistantText = last.content.some(b => b && typeof b === "object" && (b as { type?: string; text?: string }).type === "text" && String((b as { text?: string }).text ?? "").trim().length > 0);
 		}
-		return { users, assistants, lastAssistantText: lastRole === "assistant" && lastHasText };
+		return { users, assistants, lastAssistantText };
 	}
 
 	function pickBackfillPrompt(cfgPrompts: string[], last?: string): string {
@@ -479,13 +466,61 @@ export default function sessionRollover(pi: ExtensionAPI): void {
 		return choices[Math.floor(Math.random() * choices.length)] ?? pool[0];
 	}
 
+	/**
+	 * Choose how far to backfill under the CURRENT platform rules:
+	 *  - 80 assistant turns hard cap, 95 API calls cap (including retries/tool calls), 250K context cap.
+	 *  - >=2 users and >=15 assistant turns is the passing bar; 58~75 is the golden score band.
+	 * Draw a random golden target in [goldenMinAssistant, goldenMaxAssistant] (default 58~72, leaving
+	 * buffer below 80). If call/token budget comfortably covers reaching it, aim for golden;
+	 * otherwise fall back to the >=15 passing bar. Never backfill past callLimit - 8 calls or maxTokenRatio.
+	 */
+	function resolveBackfillGoal(
+		state: SessionState,
+		stats: { users: number; assistants: number },
+		tokens: number | null,
+		cfg: ReturnType<typeof loadConfig>["backfillTurns"],
+	): { targetUsers: number; targetAssistants: number; golden: boolean } | undefined {
+		const reserveCalls = 8; // keep headroom below 95 for retries
+		const budgetRemainingCalls = config.callLimit - reserveCalls - state.calls;
+		const tokenCap = config.compactAtTokens * cfg.maxTokenRatio;
+		const tokenOk = (target: number) => {
+			if (tokens === null) return true;
+			const remainingTurns = target - stats.assistants;
+			if (remainingTurns <= 0) return true;
+			const estPerTurn = Math.max(800, (tokens - 4000) / Math.max(4, stats.assistants));
+			return tokens + remainingTurns * estPerTurn <= tokenCap;
+		};
+
+		const floorUsers = Math.max(cfg.minUserTurns, 2);
+		const floorAssistants = cfg.minAssistantTurns; // 15
+
+		let targetAssistants = floorAssistants;
+		let golden = false;
+		if (cfg.preferGoldenRange) {
+			const gMin = Math.max(floorAssistants, Math.min(cfg.goldenMinAssistant, cfg.goldenMaxAssistant));
+			const gMax = Math.min(config.maxAssistantCap - 6, Math.max(gMin, cfg.goldenMaxAssistant)); // stay < 80 hard cap
+			const drawn = gMin + Math.floor(Math.random() * (gMax - gMin + 1));
+			const neededTurns = Math.max(0, drawn - stats.assistants);
+			if (stats.assistants >= drawn || (budgetRemainingCalls >= neededTurns + 3 && tokenOk(drawn))) {
+				targetAssistants = drawn;
+				golden = true;
+			}
+		}
+		// Check floor feasibility too: if we cannot even reach floor safely, only fill what fits.
+		const neededFloor = Math.max(0, targetAssistants - stats.assistants);
+		if (!golden && budgetRemainingCalls < neededFloor && budgetRemainingCalls < 1) return undefined;
+
+		const targetUsers = Math.max(floorUsers, stats.users);
+		return { targetUsers, targetAssistants, golden };
+	}
+
 	pi.on("agent_settled", (event, ctx) => {
 		if (event.aborted) return;
-		const state = states.get(ctx.sessionManager);
+		const manager = ctx.sessionManager;
+		const state = states.get(manager);
 		if (!state || state.mode === "off") return;
 		const cfg = config.backfillTurns;
 		if (!cfg.enabled) return;
-		// Never backfill during recovery, compaction or outbound sanitization.
 		if (state.compacting || state.pendingRecovery || state.redactContext || state.omitToolResults || state.excludeAuthHeaders || isAuthHeaderRecovery(ctx.sessionManager)) {
 			return;
 		}
@@ -505,59 +540,53 @@ export default function sessionRollover(pi: ExtensionAPI): void {
 		} catch {
 			return;
 		}
-		if (stats.users >= cfg.minUserTurns && stats.assistants >= cfg.minAssistantTurns) {
-			state.backfillRounds = 0;
-			return;
-		}
-		// Only pad after a clean text-bearing assistant reply (task finished, not
-		// mid-tool-chain). Also keep clear of local context and gateway call limits.
 		if (!stats.lastAssistantText) return;
-		const tokens = contextTokens(ctx);
-		if (tokens !== null && tokens >= config.compactAtTokens * cfg.maxTokenRatio) return;
-		if (state.calls >= Math.max(1, config.callLimit - 15)) return;
+
+		if (state.backfillRounds === 0 || !state.backfillGoal) {
+			state.backfillGoal = resolveBackfillGoal(state, stats, contextTokens(ctx), cfg);
+		}
 
 		const humanAtSchedule = state.humanSeq;
 		const delay = cfg.minDelayMs + Math.floor(Math.random() * (cfg.maxDelayMs - cfg.minDelayMs + 1));
 		const timer = setTimeout(() => {
-			if (state.backfillTimer === timer) state.backfillTimer = undefined;
-			if (states.get(ctx.sessionManager) !== state || state.mode === "off" || !loadConfig(configPath).backfillTurns.enabled) return;
-			if (state.humanSeq !== humanAtSchedule || state.compacting || state.pendingRecovery || state.redactContext || state.omitToolResults || state.excludeAuthHeaders) return;
-			if (state.backfillRounds >= cfg.maxRounds) {
-				state.backfillRounds = 0;
-				return;
-			}
 			try {
-				if (ctx.hasPendingMessages() || ctx.signal?.aborted || !ctx.isIdle()) return;
-			} catch {
-				return;
-			}
-			// Re-check targets and headroom right before sending.
-			try {
-				const now = countWireTurns(ctx.sessionManager);
-				if (now.users >= cfg.minUserTurns && now.assistants >= cfg.minAssistantTurns) {
+				if (state.backfillTimer === timer) state.backfillTimer = undefined;
+				// Use the captured `manager` object identity (never read properties off a stale ctx).
+				if (states.get(manager) !== state || state.mode === "off") return;
+				if (state.humanSeq !== humanAtSchedule || state.compacting || state.pendingRecovery || state.redactContext || state.omitToolResults || state.excludeAuthHeaders) return;
+				if (state.backfillRounds >= cfg.maxRounds) {
 					state.backfillRounds = 0;
+					state.backfillGoal = undefined;
 					return;
 				}
+				if (ctx.hasPendingMessages() || ctx.signal?.aborted || !ctx.isIdle()) return;
+				const now = countWireTurns(manager);
 				if (!now.lastAssistantText) return;
-			} catch {
-				return;
-			}
-			const nowTokens = contextTokens(ctx);
-			if (nowTokens !== null && nowTokens >= config.compactAtTokens * cfg.maxTokenRatio) return;
 
-			const text = pickBackfillPrompt(cfg.prompts, state.lastBackfillPrompt);
-			state.lastBackfillPrompt = text;
-			state.backfillRounds += 1;
-			try {
-				// Idle state: sendUserMessage opens a fresh natural turn; source is
-				// "extension" so our input hook will not count it as a human input.
+				let goal = state.backfillGoal;
+				if (!goal) {
+					goal = resolveBackfillGoal(state, now, contextTokens(ctx), cfg);
+					state.backfillGoal = goal;
+				}
+				if (!goal) return;
+				if (now.users >= goal.targetUsers && now.assistants >= goal.targetAssistants) {
+					state.backfillRounds = 0;
+					state.backfillGoal = undefined;
+					return;
+				}
+				const nowTokens = contextTokens(ctx);
+				if (nowTokens !== null && nowTokens >= config.compactAtTokens * cfg.maxTokenRatio) return;
+				if (state.calls >= config.callLimit - 8) return;
+
+				const text = pickBackfillPrompt(cfg.prompts, state.lastBackfillPrompt);
+				state.lastBackfillPrompt = text;
+				state.backfillRounds += 1;
 				pi.sendUserMessage(text, { expandPromptTemplates: false });
-				notify(ctx, `会话自然结束但形态偏薄（原 user ${stats.users}/${cfg.minUserTurns} 轮、助手 ${stats.assistants}/${cfg.minAssistantTurns} 轮），已自动闲聊补齐第 ${state.backfillRounds} 轮。`);
+				notify(ctx, `会话自然结束但形态偏薄（当前 user ${now.users} 轮、助手 ${now.assistants} 轮），自动补齐至 ${goal.golden ? "黄金区间" : "达标线"}目标 user≥${goal.targetUsers}、助手≥${goal.targetAssistants}（已补第 ${state.backfillRounds} 轮）。`);
 			} catch {
-				/* Optional backfill: never disturb the session on error. */
+				/* Session closed/reloaded while timer was pending: ignore silently. */
 			}
 		}, delay);
-		// Do not keep Node process alive just for a backfill timer.
 		timer.unref?.();
 		state.backfillTimer = timer;
 	});
@@ -634,6 +663,7 @@ export default function sessionRollover(pi: ExtensionAPI): void {
 		if (!state) return;
 		state.humanSeq += 1;
 		state.backfillRounds = 0;
+		state.backfillGoal = undefined;
 		if (state.backfillTimer) {
 			clearTimeout(state.backfillTimer);
 			state.backfillTimer = undefined;
@@ -855,7 +885,7 @@ export default function sessionRollover(pi: ExtensionAPI): void {
 					`当前标识成功调用 ${state.calls}/${config.callLimit} 次`,
 					`当前上下文 ${tokens ?? "未知"} tokens，压缩阈值 ${config.compactAtTokens}`,
 					`防单轮插话：${config.interjection.enabled ? "开启" : "关闭"}（本标识自动插话 ${state.interjections}/${config.interjection.maxPerIdentity} 句，真人 user ${state.humanTurns} 轮）`,
-					`收尾补齐：${config.backfillTurns.enabled ? "开启" : "关闭"}（目标 user≥${config.backfillTurns.minUserTurns}、含文本助手≥${config.backfillTurns.minAssistantTurns}，本轮已补 ${state.backfillRounds}/${config.backfillTurns.maxRounds}）`,
+					`收尾补齐：${config.backfillTurns.enabled ? "开启" : "关闭"}（保底 user≥${config.backfillTurns.minUserTurns}、助手≥${config.backfillTurns.minAssistantTurns}；黄金目标 ${config.backfillTurns.preferGoldenRange ? `${config.backfillTurns.goldenMinAssistant}~${config.backfillTurns.goldenMaxAssistant}` : "关闭"}，本轮已补 ${state.backfillRounds}/${config.backfillTurns.maxRounds}）`,
 					...(state.stopReason ? [`停止原因：${state.stopReason}`] : []),
 				].join("\n"),
 				"info",

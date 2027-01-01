@@ -44,9 +44,9 @@ This session has reached its limit of 100 turns. Start a new session to continue
 
 因为 Pi 对不同 API 的失败格式化方式不同（`<标签> API error (<状态>): <body>`、`<状态>: <body>`，或 SDK 已把 body 折进 message 的无前缀形式），前缀形状不做任何假设：跳过 `{retry}` 这类简单占位符后，只解析第一个候选对象，忽略后面追加的重试提示。外层 JSON 损坏时不会继续尝试解析内层对象。
 
-仍会被拒绝的情况：其他数字或单位（如 `1000 轮`、`250M`、`1000 API calls`）、否定陈述、账号配额而非会话上限（如 `Your account has reached...`）、仅要求稍后重试或附带 `or retry later` 等备选分支、`code`/`type` 不是 `invalid_request_error`、嵌套 `error.code` 非空且不等于 `invalid_request_error`、数组包裹的 body、JSON 损坏、以及没有 JSON body 的纯文本。
+仍会被拒绝的情况：超出合理会话额度区间的数字或错误单位（如 `1000 轮`、`5 轮`、`250M`、`1000 API calls`）、否定陈述、账号配额而非会话上限（如 `Your account has reached...`）、仅要求稍后重试或附带 `or retry later` 等备选分支、`code`/`type` 不是 `invalid_request_error`、嵌套 `error.code` 非空且不等于 `invalid_request_error`、数组包裹的 body、JSON 损坏、以及没有 JSON body 的纯文本。
 
-数字和单位仍限定为 `100 轮`、`100 次` 或 `250K`（不区分 K 的大小写）。
+**数字不写死为某一个固定值**（兼容平台调整上限）：只要单位是轮/助手轮（`轮`、`turns`、`rounds`、`assistant turns`）、调用次数（`次`、`calls`）或上下文 K 容量（`K`），且数字在合理会话额度区间（10～500），加上明确的“新开会话继续”指令和 `invalid_request_error`，都会被识别（例如 `80 assistant turns`、`70 turns`、`95 API calls`、`90 calls`、`120 turns` 等）。轮次类归为 `round-limit`（先整理摘要再换全新标识）；调用类归为 `call-limit`（结合本地 `callLimit` 配置，默认 95 次）；上下文类归为 `context-limit`。本地是否提前压缩的阈值由配置项 `callLimit`（默认 95，兼容迁移旧默认 100）和 `maxAssistantCap`（默认 80）控制。
 
 ### 密钥/凭据拦截（credential-block）
 
@@ -126,7 +126,7 @@ This session was stopped because it may contain confidential or restricted sensi
 
 压缩判断：
 
-- **上下文上限、100 轮上限、仅正则匹配的变体**：网关已明确判定当前会话不可继续，直接压缩。
+- **上下文上限、轮次上限（如 `100 turns`、`80 assistant turns`，含 `Tool use can add turns.` 说明与 `This request is not scored...` 不计分后缀）、仅正则匹配的变体**：网关已明确判定当前会话不可继续，直接走“整理摘要 → 换全新标识 → 补齐多轮背景继续”。这类报错注明 `This request is not scored`（本次请求不计分，不连累通过率），之前已通过的记录保留各自判定。
 - **100 次调用上限**：当前标识下成功调用数达到 `callLimit`，或本地估算上下文达到 `compactAtTokens` 时压缩；否则只换标识，交给 Pi 原生重试一次。
 
 ## 动作顺序
@@ -155,14 +155,18 @@ This session was stopped because it may contain confidential or restricted sensi
 背景：有些短任务你只发了 1 句指令，模型不到 15 轮就正常做完了（没撞上限，直接 `stop` 结束）。这个会话没出过事，但服务端看到的形态很单薄：只有 1 个 `user`、不到 15 个 `role: "assistant"`。开启 `backfillTurns`（默认开启）后：
 
 - 当一轮任务**自然结束**（`agent_settled` 且非用户 Esc 中断）时，检查当前上下文转换成线上消息后的 `user` 数量和**含非空文本块的 `assistant` 消息**数量（Responses API 里工具调用是 `function_call` 不带 `role`，只有文本块算 `role: "assistant"`）。
-- 若 `user < minUserTurns`（默认 2）或含文本助手消息 `< minAssistantTurns`（默认 15），在 **1.2～3.5 秒随机间隔**后自动补一句**自然收尾对话**（专用 20 句收尾话术池，明确“这次先到这里、不用继续改、我晚点自己看”，所以模型收到后只会简短回复一句并 `stop`，**不会继续改代码、不会调工具**），如此往复直到两个指标都达标。
+- **两档目标自动选择（适配现平台“80 轮助手硬上限 / 95 次调用上限 / 250K 上下文 / 15 轮达标 / 58~75 黄金区间”规则）**：
+  - **冲黄金区间（`preferGoldenRange: true` 默认开）**：每次收尾开始时先随机抽一个黄金目标（默认在 **58～72** 之间抽，刻意离 80 轮硬上限留出安全余量）。只有当**剩余调用额度**（`callLimit - 8 次安全缓冲 - 当前已用次数`）和**剩余上下文空间**都足够支撑补到该目标时，才补到黄金区间。
+  - **自动降级保底**：若预算不够冲到黄金目标，自动降级只补到保底达标线（`minUserTurns: 2` 且 `minAssistantTurns: 15`）。
+  - 助手轮数按 Pi 会话中当前上下文里的 `assistant` 消息回合数计（与网关 `Tool use can add turns` 口径一致，跑过工具循环的会话助手轮次早已累计）。
+  - 补话在 **1.2～3.5 秒随机间隔**后发出，使用专用 **50 句**自然收尾话术池（明确“这次先到这里、不用继续改、我晚点自己看”），模型收到后只简短回一句文本就 `stop`——**不调工具、不改代码、不额外消耗工具调用次数**（但仍计入 API 调用次数，所以用 `callLimit - 8` 严格卡预算）。
 - **真人优先**：只要用户敲了新输入（`input` 来源非 extension），立即清掉排队中的补齐定时器并重置轮数。
 - **绝不凑数撞上限**：
   - 上下文 tokens 达到 `compactAtTokens × maxTokenRatio`（默认 240K × 0.85 = 20.4 万）时停止补齐；
-  - 当前标识成功调用数达到 `callLimit - 15`（默认 ≥85 次）时停止补齐；
+  - 当前标识成功调用数达到 `callLimit - 8`（默认 ≥87 次）时立即停止补齐；
   - 正在压缩、处于任何恢复链（`pendingRecovery`）、正在做凭据/认证头/封停清理时不补齐；
   - 最后一条不是干净的助手文本回复时不补齐；
-  - 单次收尾最多补 `maxRounds`（默认 20）轮，硬封顶防死循环。
+  - 单次收尾最多补 `maxRounds`（默认 80）轮，硬封顶防死循环。
 - 补齐消息通过 `pi.sendUserMessage` 发送（`source: "extension"`），落盘与线上均为原生 `role: "user"`，不触发 `input` 重预算逻辑。
 
 ## 终止条件
@@ -196,7 +200,8 @@ This session was stopped because it may contain confidential or restricted sensi
 ```json
 {
   "globalEnabled": false,
-  "callLimit": 100,
+  "callLimit": 95,
+  "maxAssistantCap": 80,
   "compactAtTokens": 240000,
   "maxContinuations": 3,
   "blockAutoCompaction": true,
@@ -215,7 +220,10 @@ This session was stopped because it may contain confidential or restricted sensi
     "enabled": true,
     "minUserTurns": 2,
     "minAssistantTurns": 15,
-    "maxRounds": 20,
+    "preferGoldenRange": true,
+    "goldenMinAssistant": 58,
+    "goldenMaxAssistant": 72,
+    "maxRounds": 80,
     "minDelayMs": 1200,
     "maxDelayMs": 3500,
     "maxTokenRatio": 0.85,

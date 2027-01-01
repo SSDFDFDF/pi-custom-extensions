@@ -38,9 +38,9 @@ export type SessionLimitKind = "call-limit" | "context-limit" | "round-limit" | 
 // Match the whole limit clause and the instruction, not numbers in arbitrary provider text.
 const TRAILING_NOTE = /[。.!！]?(?:（[^（）]*）|\([^()]*\))[。.!！]?$/u;
 const NEW_SESSION = /^(.{1,40}上限)[，,。.;；:：!！]?请(?:直接)?(?:新开(?:一个)?会话|(?:开启|创建|打开)(?:一个)?新会话)(?:继续(?:对话)?)?[。.!！]?$/u;
-const ROUND_LIMIT = /^(?:当前|本|该)会话(?:累计)?(?:已达到?|已超过)100轮的?上限$/u;
-const CALL_LIMIT_PATTERN = /^(?:当前|本|该)会话(?:累计)?调用(?:次数)?(?:已达到?|已超过)100次的?上限$/u;
-const CONTEXT_LIMIT_PATTERN = /^(?:当前|本|该)会话的?上下文(?:已?接近|已达到?|已超过)250k(?:tokens?)?的?上限$/iu;
+const ROUND_LIMIT = /^(?:当前|本|该)会话(?:累计)?(?:已达到?|已超过)(\d{2,3})轮(?:的)?(?:上限|限制)$/u;
+const CALL_LIMIT_PATTERN = /^(?:当前|本|该)会话(?:累计)?调用(?:次数)?(?:已达到?|已超过)(\d{2,3})次的?上限$/u;
+const CONTEXT_LIMIT_PATTERN = /^(?:当前|本|该)会话的?上下文(?:已?接近|已达到?|已超过)(\d{2,3})k(?:tokens?)?的?上限$/iu;
 
 // English counterparts of the same three gateway limits. Whole-clause anchored:
 // session subject + affirmative limit verb + exact 100 calls / 100 rounds / 250K,
@@ -51,9 +51,11 @@ const EN_VERB = String.raw`(?:has\s+(?:already\s+|now\s+)?)?(?:reached|exceeded|
 const EN_APPROACH = String.raw`(?:is\s+(?:now\s+)?(?:approaching|near|close\s+to)|${EN_VERB}(?:\s+or\s+is\s+close\s+to)?)`;
 const EN_NEW_SESSION = String.raw`(?:please\s+|directly\s+)*(?:start|open|create)\s+(?:a\s+)?new\s+session(?:\s+to\s+continue(?:\s+(?:the\s+)?(?:task|conversation|work))?)?`;
 const EN_REASSURANCE = String.raw`(?:previously\s+approved\s+records\s+are\s+unaffected|previous(?:ly)?\s+(?:approved\s+)?(?:records|rounds?|messages?|history)\s+(?:are\s+)?(?:unaffected|preserved|retained)|completed\s+turns?\s+(?:will\s+still\s+count|still\s+count)(?:\s+toward\s+your\s+pass\s+rate)?)`;
-const EN_ROUND_LIMIT = new RegExp(String.raw`^${EN_SUBJECT}\s+${EN_VERB}\s+(?:its\s+|the\s+)?(?:limit\s+of\s+)?100[\s-]*(?:rounds?|turns?)(?:\s+(?:limit|cap))?$`, "i");
-const EN_CALL_PATTERN = new RegExp(String.raw`^${EN_SUBJECT}\s+${EN_VERB}\s+(?:its\s+|the\s+)?(?:limit\s+of\s+)?100[\s-]*(?:api[\s-]+)?calls?(?:\s+(?:limit|cap))?$`, "i");
-const EN_CONTEXT_PATTERN = new RegExp(String.raw`^${EN_SUBJECT}(?:'s)?\s+(?:context(?:\s+window)?\s+)?${EN_APPROACH}\s+(?:its\s+|the\s+)?(?:context\s+)?(?:limit\s+of\s+)?250\s*k(?:\s*tokens?)?(?:\s+context)?(?:\s+(?:limit|cap))?$`, "i");
+const EN_ROUND_LIMIT = new RegExp(String.raw`^${EN_SUBJECT}\s+${EN_VERB}\s+(?:its\s+|the\s+)?(?:limit\s+of\s+)?(\d{2,3})[\s-]*(?:(?:assistant|tool(?:[-\s]use)?)[\s-]+)?(?:rounds?|turns?)(?:\s+(?:limit|cap))?$`, "i");
+// Explanatory note on tool-use accounting, not an instruction to retry.
+const EN_TOOL_TURN_NOTE = /\s+Tool use can add turns\.(?=\s+(?:please\s+|directly\s+)*(?:start|open|create)\b)/iu;
+const EN_CALL_PATTERN = new RegExp(String.raw`^${EN_SUBJECT}\s+${EN_VERB}\s+(?:its\s+|the\s+)?(?:limit\s+of\s+)?(\d{2,3})[\s-]*(?:api[\s-]+)?calls?(?:\s+(?:limit|cap))?$`, "i");
+const EN_CONTEXT_PATTERN = new RegExp(String.raw`^${EN_SUBJECT}(?:'s)?\s+(?:context(?:\s+window)?\s+)?${EN_APPROACH}\s+(?:its\s+|the\s+)?(?:context\s+)?(?:limit\s+of\s+)?(\d{2,3})\s*k(?:\s*tokens?)?(?:\s+context)?(?:\s+(?:limit|cap))?$`, "i");
 
 // Every recognized limit is handled by session-rollover. Only the exact call-limit message
 // keeps a compaction threshold; all other matches must compact before continuing.
@@ -70,16 +72,27 @@ const EN_TAIL_FORBIDDEN = /\bretry\b|\btry\s+again\b|\bwait\b|稍后|重试/iu;
 // known sentence between the limit clause and the new-session instruction.
 const EN_CALL_ACCOUNTING_NOTE = /\s+Calls carry over across days and retries may count\.(?=\s+(?:please\s+|directly\s+)*(?:start|open|create)\b)/iu;
 
+// Numeric limit is dynamic (not hardcoded to 80/95/100), bounded to plausible session caps (10~500).
+function withinSessionCap(raw: string | undefined): boolean {
+	const n = Number(raw);
+	return Number.isInteger(n) && n >= 10 && n <= 500;
+}
+
 function matchEnglishLimit(text: string): SessionLimitKind | undefined {
-	const raw = text.trim().replace(/\s+/gu, " ").replace(EN_CALL_ACCOUNTING_NOTE, "");
+	const raw = text.trim().replace(/\s+/gu, " ").replace(EN_CALL_ACCOUNTING_NOTE, "").replace(EN_TOOL_TURN_NOTE, "");
 	const instruction = new RegExp(String.raw`^(.+?)[.,;:!]?\s+(${EN_NEW_SESSION})(?=$|[\s.,;:!])\s*[.,;:!]?\s*(.*)$`, "iu").exec(raw);
 	if (!instruction) return;
 	const reason = instruction[1];
 	const tail = (instruction[3] ?? "").trim().replace(/[。！!]+$/u, "");
 	if (tail.length > 240 || EN_TAIL_FORBIDDEN.test(tail)) return;
-	if (EN_ROUND_LIMIT.test(reason)) return "round-limit";
-	if (EN_CALL_PATTERN.test(reason)) return raw === EN_CALL_LIMIT_MESSAGE ? "call-limit" : "manual-limit";
-	if (EN_CONTEXT_PATTERN.test(reason)) return "context-limit";
+	const rm = EN_ROUND_LIMIT.exec(reason);
+	if (rm && withinSessionCap(rm[1])) return "round-limit";
+	const cm = EN_CALL_PATTERN.exec(reason);
+	if (cm && withinSessionCap(cm[1])) {
+		return raw === EN_CALL_LIMIT_MESSAGE || /^This session has reached its limit of \d{2,3}(?: API)? calls$/i.test(reason) ? "call-limit" : "manual-limit";
+	}
+	const xm = EN_CONTEXT_PATTERN.exec(reason);
+	if (xm && withinSessionCap(xm[1])) return "context-limit";
 }
 
 /** End of the first complete JSON object, so a trailing retry hint cannot hide the body. */
@@ -442,9 +455,15 @@ export function matchSessionLimit(message: {
 	if (/\d\s+\d/u.test(main)) return; // Never turn "1 00" into "100".
 	const reason = NEW_SESSION.exec(main.replace(/\s+/gu, ""))?.[1];
 	if (reason) {
-		if (ROUND_LIMIT.test(reason)) return "round-limit";
-		if (CALL_LIMIT_PATTERN.test(reason)) return text === CALL_LIMIT ? "call-limit" : "manual-limit";
-		if (CONTEXT_LIMIT_PATTERN.test(reason)) return text === CONTEXT_LIMIT ? "context-limit" : "manual-limit";
+		const rm = ROUND_LIMIT.exec(reason);
+		if (rm && withinSessionCap(rm[1])) return "round-limit";
+		const cm = CALL_LIMIT_PATTERN.exec(reason);
+		if (cm && withinSessionCap(cm[1])) {
+			const compactMain = main.replace(/\s+/gu, "");
+			return text === CALL_LIMIT || /^(?:当前|本|该)会话(?:累计)?(?:调用(?:已达|达到|已达到)|已达|达到)\d{2,3}次上限$/u.test(compactMain) ? "call-limit" : "manual-limit";
+		}
+		const xm = CONTEXT_LIMIT_PATTERN.exec(reason);
+		if (xm && withinSessionCap(xm[1])) return text === CONTEXT_LIMIT ? "context-limit" : "manual-limit";
 		return;
 	}
 	return matchEnglishLimit(text);

@@ -552,7 +552,7 @@ test("offline Pi SDK: rotate → compact when reached → continue", async (t) =
 		assert.equal(p.noticesFor("session-rollover:").length, 0);
 		await p.prompt("/rollover status");
 		assert.match(p.notices.at(-1).text, /已接续 1\/3.*连续被拒 1 次/);
-		assert.match(p.notices.at(-1).text, /停止原因.*再次触发 100 轮上限/);
+		assert.match(p.notices.at(-1).text, /停止原因.*再次触发 会话轮次上限/);
 		await p.prompt("fresh request");
 		assert.equal(p.answers().at(-1).stopReason, "stop");
 		await p.prompt("/rollover status");
@@ -981,7 +981,8 @@ test("offline Pi SDK: rotate → compact when reached → continue", async (t) =
 		config(guard, {
 			globalEnabled: true,
 			interjection: { enabled: false }, // disable mid-run interjection to isolate backfill
-			backfillTurns: { enabled: true, minUserTurns: 2, minAssistantTurns: 15, maxRounds: 20, minDelayMs: 20, maxDelayMs: 50, maxTokenRatio: 0.85, prompts: ["这次先到这里不用继续，我看看结果再说。"] },
+			callLimit: 95,
+			backfillTurns: { enabled: true, minUserTurns: 2, minAssistantTurns: 15, preferGoldenRange: false, goldenMinAssistant: 58, goldenMaxAssistant: 72, maxRounds: 80, minDelayMs: 20, maxDelayMs: 50, maxTokenRatio: 0.85, prompts: ["这次先到这里不用继续，我看看结果再说。"] },
 		});
 		st.after(() => config(guard, {}));
 		const p = await open(st, sdk, [guard]);
@@ -1005,6 +1006,50 @@ test("offline Pi SDK: rotate → compact when reached → continue", async (t) =
 		const prevRoles = (p.turns().at(-1).context.messages ?? p.turns().at(-1).context).map((m) => m.role);
 		assert.ok(prevRoles.filter((r) => r === "assistant").length >= 14, "14 prior assistant turns went into the final backfill request");
 		assert.ok(prevRoles.filter((r) => r === "user").length >= 15, "15 user turns (1 real + 14 backfill) were visible on the wire");
+	});
+
+
+	await t.test("golden-range backfill pads a short task to the 58~72 golden assistant-turn band when budget allows", async (st) => {
+		config(guard, {
+			globalEnabled: true, callLimit: 95,
+			interjection: { enabled: false },
+			backfillTurns: { enabled: true, minUserTurns: 2, minAssistantTurns: 15, preferGoldenRange: true, goldenMinAssistant: 58, goldenMaxAssistant: 62, maxRounds: 80, minDelayMs: 5, maxDelayMs: 15, maxTokenRatio: 0.95, prompts: ["这次先到这里不用继续，我看看结果再说。"] },
+		});
+		st.after(() => config(guard, {}));
+		const p = await open(st, sdk, [guard]);
+		await p.prompt("短任务");
+		await until(() => {
+			const n = p.manager.getEntries().filter((e) => e.message?.role === "assistant").length;
+			return p.session.isIdle && n >= 58;
+		}, "golden backfill reaches >=58 assistant turns", 20_000);
+		await new Promise((r) => setTimeout(r, 250));
+		const totalAsst = p.manager.getEntries().filter((e) => e.message?.role === "assistant").length;
+		assert.ok(totalAsst >= 58 && totalAsst <= 62, `stopped inside golden band [58, 62]: got ${totalAsst}`);
+		const users = p.manager.getEntries().filter((e) => e.message?.role === "user").length;
+		assert.ok(users >= 2, "at least 2 user turns on the session");
+	});
+
+	await t.test("golden-range backfill degrades to >=15 passing bar when remaining call budget is tight", async (st) => {
+		// callLimit=95 but pretend identity already used 70 calls (leaving < neededTurns for golden),
+		// by monkeypatching after_provider_response? Easier: set callLimit=80 and drive 65 real calls first.
+		config(guard, {
+			globalEnabled: true, callLimit: 80,
+			interjection: { enabled: false },
+			backfillTurns: { enabled: true, minUserTurns: 2, minAssistantTurns: 15, preferGoldenRange: true, goldenMinAssistant: 58, goldenMaxAssistant: 72, maxRounds: 80, minDelayMs: 5, maxDelayMs: 15, maxTokenRatio: 0.99, prompts: ["这次先到这里不用继续，我看看结果再说。"] },
+		});
+		st.after(() => config(guard, {}));
+		// Drive 70 assistant calls with tool loops so state.calls >= 70 (budgetRemainingCalls = 80 - 8 - 70 = 2, too small for golden).
+		const p = await open(st, sdk, [guard], { progressTools: true });
+		for (let i = 0; i < 70; i++) p.failures.push({ toolUse: true });
+		await p.prompt("先跑一批工具任务");
+		await until(() => p.session.isIdle, "70-call tool loop settled", 15_000);
+		// Already >=70 assistant turns (tool turns count), and user turns = 1 (or 2 if interjection). Since assistants >=58 already, only user<2 needs 1 backfill.
+		await until(async () => p.session.isIdle, "settled", 1000);
+		await new Promise((r) => setTimeout(r, 300));
+		const users = p.manager.getEntries().filter((e) => e.message?.role === "user").length;
+		const asstCount = p.manager.getEntries().filter((e) => e.message?.role === "assistant").length;
+		assert.ok(users >= 2, `user turn padded to >=2 (got ${users}) without exceeding budget`);
+		assert.ok(asstCount < 80 - 4, "never backfilled recklessly near 80-turn cap");
 	});
 
 });

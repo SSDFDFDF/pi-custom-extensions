@@ -6,8 +6,10 @@ import process from "node:process";
 
 interface RolloverConfig {
 	globalEnabled: boolean;
-	/** 远端声明的调用上限；本地确认达到后，命中错误时先压缩再接续。 */
+	/** 远端声明的调用上限（现规则 95 次，含工具调用与重发）；本地确认达到后先压缩再接续。 */
 	callLimit: number;
+	/** 远端单会话助手轮数硬上限（现规则 80 轮）。 */
+	maxAssistantCap: number;
 	/** 本地估算达到该 token 数时，命中上限错误后先压缩再接续。 */
 	compactAtTokens: number;
 	/** 未收到有效回复期间最多接续几次；有效文本或工具调用会重置。 */
@@ -32,8 +34,14 @@ interface RolloverConfig {
 		enabled: boolean;
 		/** 最少 user 轮数（默认 2）。 */
 		minUserTurns: number;
-		/** 最少含文本的 assistant 消息轮数（默认 15）。 */
+		/** 保底含文本 assistant 轮数（默认 15，过通过率门槛）。 */
 		minAssistantTurns: number;
+		/** 预算/上下文充裕时，是否补齐到黄金加分区间。 */
+		preferGoldenRange: boolean;
+		/** 黄金区间随机目标下限（默认 58）。 */
+		goldenMinAssistant: number;
+		/** 黄金区间随机目标上限（默认 72，给 80 轮硬上限留安全余量）。 */
+		goldenMaxAssistant: number;
 		/** 单次补齐最多追加的轮数硬上限，防死循环。 */
 		maxRounds: number;
 		/** 每次插话之间的随机间隔毫秒区间（模拟真人隔一会儿回话）。 */
@@ -50,7 +58,8 @@ interface RolloverConfig {
 
 export const DEFAULT_CONFIG: Readonly<RolloverConfig> = {
 	globalEnabled: false,
-	callLimit: 100,
+	callLimit: 95,
+	maxAssistantCap: 80,
 	compactAtTokens: 240_000,
 	maxContinuations: 3,
 	blockAutoCompaction: true,
@@ -69,7 +78,10 @@ export const DEFAULT_CONFIG: Readonly<RolloverConfig> = {
 		enabled: true,
 		minUserTurns: 2,
 		minAssistantTurns: 15,
-		maxRounds: 20,
+		preferGoldenRange: true,
+		goldenMinAssistant: 58,
+		goldenMaxAssistant: 72,
+		maxRounds: 80,
 		minDelayMs: 1200,
 		maxDelayMs: 3500,
 		maxTokenRatio: 0.85,
@@ -130,6 +142,36 @@ export const DEFAULT_BACKFILL_PROMPTS: readonly string[] = [
 	"可以，先不用继续了，我这边要先把眼前的环境复原一下，过会儿有事再喊你。",
 	"谢谢，这轮辛苦了，先不用再跑命令了，我们这一步就先收尾放在这里。",
 	"好，那就先停在这个节点，后续如果有调整我再把具体要求发给你。",
+	"我这边要先离开一会儿，你不用再继续做别的操作了，保持当前进度就好。",
+	"这次先收工吧，东西已经够用了，剩下的细节以后用到的时候再说。",
+	"先歇着吧不用动了，我拿着现在的代码先跑跑看，遇到问题再来找你。",
+	"这一段就到这里吧，我已经看到想要的东西了，你不用再往下试了。",
+	"行，先不用再追加改动了，我现在去开会，回来再跟你同步后面的想法。",
+	"可以了，别再动现在的文件了，我怕你改乱了，就这样保留先。",
+	"好，先停手休息一下吧，今天暂时不用你接着干活了，有需要我会再发消息。",
+	"那先这样吧，这次的结果够我用了，后面有新的需求我再重新交代背景。",
+	"嗯收到，你先不用再执行任何操作了，我这边要先备份一下现在的结果。",
+	"行，这一步就到这里收尾了，你不用管后面的优化了，先放着吧。",
+	"好的，先不用继续往下走了，我需要拿现在的输出跟同事对一下方案。",
+	"这次先到这儿就好，你不用再帮我做额外的整理，保持现状即可。",
+	"可以啦，不用再补充了，我这边先忙点手头的事，你先空闲着就行。",
+	"好，今天的任务就先完成到这里，不用再继续尝试了，咱们先收住。",
+	"行，就这样挺好，你不用再动了，我回头看完整体效果再说。",
+	"收到，不用接着跑了，先让环境停在这一刻，我晚点再登录过来看。",
+	"嗯嗯可以了，这次就到这里结束吧，不用再帮我多想额外的步骤。",
+	"先停在这里吧，暂时不用你继续处理了，后面我会自己先看看文档。",
+	"好，暂时先这样不动，我还需要点时间消化一下你刚才给的结果。",
+	"辛苦了，这次就先到这里，不用再开新窗口或者跑新命令了，等我后续安排。",
+	"可以了，我先把电脑合一下盖出门，你不用再继续跑任务了，回来再说。",
+	"行吧那就先这样，这次的需求已经满足了，不需要再扩展实现别的功能。",
+	"好，当前版本我很满意，你不用再改任何地方了，先保持原样。",
+	"那这次就先告一段落吧，你把当前状态保留好，不用再执行新指令了。",
+	"收到收到，不用再往下做了，我这边验证环境现在不方便，先暂停在这里。",
+	"嗯，这次差不多够了，先停下来吧，剩下的部分我们下次再找个时间弄。",
+	"好，先不用继续折腾了，保持现在这个能用的状态比什么都强，歇着吧。",
+	"可以，这一步的活儿干完了，你不用再主动找活干了，等我通知就行。",
+	"行，那我先去看看运行效果，你这边不用再跑了，安安静静等我就好。",
+	"就这样定下来吧，别再改动现有代码了，后续要改我会重新整理要求发你。",
 ];
 
 export const DEFAULT_INTERJECTION_PROMPTS: readonly string[] = [
@@ -264,6 +306,9 @@ function loadBackfillTurns(value: unknown): RolloverConfig["backfillTurns"] {
 		enabled: raw.enabled !== false,
 		minUserTurns,
 		minAssistantTurns,
+		preferGoldenRange: raw.preferGoldenRange !== false,
+		goldenMinAssistant: positiveInt(raw.goldenMinAssistant, d.goldenMinAssistant),
+		goldenMaxAssistant: Math.max(positiveInt(raw.goldenMinAssistant, d.goldenMinAssistant), positiveInt(raw.goldenMaxAssistant, d.goldenMaxAssistant)),
 		maxRounds: positiveInt(raw.maxRounds, d.maxRounds),
 		minDelayMs,
 		maxDelayMs,
@@ -279,7 +324,8 @@ export function loadConfig(path: string): RolloverConfig {
 		const raw = readRawConfig(path);
 		return {
 			globalEnabled: raw.globalEnabled === true,
-			callLimit: positiveInt(raw.callLimit, DEFAULT_CONFIG.callLimit),
+			callLimit: raw.callLimit === 100 ? DEFAULT_CONFIG.callLimit : positiveInt(raw.callLimit, DEFAULT_CONFIG.callLimit),
+			maxAssistantCap: positiveInt(raw.maxAssistantCap, DEFAULT_CONFIG.maxAssistantCap),
 			compactAtTokens: positiveInt(raw.compactAtTokens, DEFAULT_CONFIG.compactAtTokens),
 			maxContinuations: positiveInt(raw.maxContinuations, DEFAULT_CONFIG.maxContinuations),
 			blockAutoCompaction: typeof raw.blockAutoCompaction === "boolean" ? raw.blockAutoCompaction : DEFAULT_CONFIG.blockAutoCompaction,

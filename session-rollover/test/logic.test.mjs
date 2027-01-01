@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { beforeEach, test } from "node:test";
 import { buildSessionContext as piBuildSessionContext } from "@earendil-works/pi-coding-agent";
 import { createJiti } from "jiti";
-import { AUTH_HEADER, AUTH_HEADER_MESSAGE, CALL, CONTEXT, CREDENTIAL, CREDENTIAL_MESSAGE, CREDENTIAL_ZH, EN_CALL, EN_CALL_MESSAGE, EN_CALL_ACCOUNTING, EN_CALL_ACCOUNTING_MESSAGE, EN_CONTEXT, EN_CONTEXT_MESSAGE, EN_CONTEXT_REACHED_OR_CLOSE, EN_CONTEXT_REACHED_OR_CLOSE_MESSAGE, EN_ROUND_TURNS, EN_ROUND_TURNS_MESSAGE, PROVIDER, ROUND, SENSITIVE_SESSION_STOPPED, SENSITIVE_SESSION_STOPPED_MESSAGE, SESSION_STOPPED } from "./_errors.mjs";
+import { AUTH_HEADER, AUTH_HEADER_MESSAGE, CALL, CONTEXT, CREDENTIAL, CREDENTIAL_MESSAGE, CREDENTIAL_ZH, EN_CALL, EN_CALL_MESSAGE, EN_CALL_ACCOUNTING, EN_CALL_ACCOUNTING_MESSAGE, EN_CONTEXT, EN_CONTEXT_MESSAGE, EN_CONTEXT_REACHED_OR_CLOSE, EN_CONTEXT_REACHED_OR_CLOSE_MESSAGE, EN_ROUND_TURNS, EN_ROUND_TURNS_MESSAGE, EN_ASSISTANT_TURNS_80, EN_ASSISTANT_TURNS_80_MESSAGE, PROVIDER, ROUND, SENSITIVE_SESSION_STOPPED, SENSITIVE_SESSION_STOPPED_MESSAGE, SESSION_STOPPED } from "./_errors.mjs";
 
 const registry = Symbol.for("pi.client-mimic.rewrite-service-registry");
 let configPath;
@@ -78,7 +78,7 @@ test("recognize the body even when another extension already appended a retry hi
 test("reject other limits, wrong markers, malformed JSON and non-errors", () => {
 	for (const error of [
 		CALL.replace("100", "1000"), CONTEXT.replace("250K", "250M"), CALL.replace("请新开", "请稍后重试或新开"),
-		ROUND.replace("100 轮", "101 轮"), ROUND.replace("当前会话", "其他会话"),
+		ROUND.replace("100 轮", "9 轮"), ROUND.replace("当前会话", "其他会话"),
 		CALL.replace('"message"', '"detail"'), CALL.replace('"code"', '"other"'),
 		CALL.replace('"type":"invalid_request_error"', '"type":"server_error"'),
 		CALL.replace('"code":"invalid_request_error"', '"code":"server_error"'),
@@ -161,13 +161,13 @@ test("recognize English session-limit bodies, including trailing kun-retry-nl te
 	const tagged = `${EN_CALL} [kun-retry-nl] provider returned error; treating no-limit mode (any error) as retryable.`;
 	assert.equal(shared.matchSessionLimit(failure(tagged)), "call-limit");
 	assert.equal(shared.matchSessionLimit(gatewayError(`${EN_CALL_MESSAGE}\n`)), "call-limit");
-	assert.equal(shared.matchSessionLimit(gatewayError("This session has reached its limit of 100 API calls. Start a new session to continue (Previously approved records are unaffected).")), "manual-limit");
+	assert.equal(shared.matchSessionLimit(gatewayError("This session has reached its limit of 100 API calls. Start a new session to continue (Previously approved records are unaffected).")), "call-limit");
 	assert.equal(shared.matchSessionLimit(failure(`429: ${EN_CALL}`)), "call-limit");
 	assert.equal(shared.matchSessionLimit(failure(EN_CALL, { provider: "pirten" })), "call-limit");
 	const nested = JSON.stringify({ error: { type: "invalid_request_error", message: EN_CALL_MESSAGE } });
 	assert.equal(shared.matchSessionLimit(failure(`openai API error (429): ${nested}`)), "call-limit");
+	assert.equal(shared.matchSessionLimit(gatewayError("This session has reached its limit of 100 API calls. Please start a new session to continue.")), "call-limit");
 	for (const message of [
-		"This session has reached its limit of 100 API calls. Please start a new session to continue.",
 		"The current session reached the limit of 100 calls; open a new session to continue the conversation. (Earlier records are kept.)",
 		"Current session exceeded its limit of 100 API calls. Create a new session.",
 	]) assert.equal(shared.matchSessionLimit(gatewayError(message)), "manual-limit", message);
@@ -266,7 +266,7 @@ test("recognize 100 turns with Completed turns tail and session-stopped envelope
 		"This session has reached its limit of 100 turns. Start a new session to continue, or retry after a few minutes.",
 		"This session has reached its limit of 100 turns. Start a new session to continue or try again now.",
 		"This session has reached its limit of 100 turns. Start a new session to continue. You can retry later.",
-		"This session has reached its limit of 101 turns. Start a new session to continue. Completed turns are unaffected.",
+		"This session has reached its limit of 1000 turns. Start a new session to continue. Completed turns are unaffected.",
 	]) assert.equal(shared.matchSessionLimit(gatewayError(bad)), undefined, bad);
 
 	assert.equal(shared.matchSessionLimit(failure(SESSION_STOPPED)), "session-stopped");
@@ -875,9 +875,9 @@ test("a stale UI cannot interrupt recovery or cache a failed footer update", asy
 	const stale = () => { throw new Error("disposed UI"); };
 	const result = h.end(failure(CALL), { ui: { notify: stale, setStatus: stale } });
 	assert.ok(result.message);
-	assert.equal(h.statuses.at(-1).text, "↻S 0/3 0/100");
+	assert.equal(h.statuses.at(-1).text, "↻S 0/3 0/95");
 	h.hooks.get("turn_start")({}, h.ctx);
-	assert.equal(h.statuses.at(-1).text, "↻S 1/3 0/100");
+	assert.equal(h.statuses.at(-1).text, "↻S 1/3 0/95");
 });
 
 test("off by default: no rotation, no rewrite, no compaction, no toggle noise", async () => {
@@ -969,7 +969,7 @@ test("turn_start picks up config repair and deletion without recreating the file
 
 test("numeric config keeps existing conversion, flooring and fallback rules", async () => {
 	const h = harness();
-	for (const [value, expected] of [["5.9", 5], [1.1, 1], [true, 1], [false, 100], ["", 100], [-1, 100], [0.9, 100]]) {
+	for (const [value, expected] of [["5.9", 5], [1.1, 1], [true, 1], [false, 95], ["", 95], [-1, 95], [0.9, 95]]) {
 		writeFileSync(configPath, JSON.stringify({ globalEnabled: true, callLimit: value }));
 		await h.command("status");
 		assert.equal(h.statuses.at(-1).text, `↻G 0/3 0/${expected}`, JSON.stringify(value));
@@ -981,14 +981,14 @@ test("switching scope preserves pending compaction; only its first callback cont
 	const h = await enabledHarness({ compact: callbacks => { pending = callbacks; } });
 	h.end(failure(CONTEXT));
 	await h.command("global on");
-	assert.equal(h.statuses.at(-1).text, "↻G 1/3 0/100 压缩中");
+	assert.equal(h.statuses.at(-1).text, "↻G 1/3 0/95 压缩中");
 	writeFileSync(configPath, JSON.stringify({ globalEnabled: true, continuePrompt: "updated" }));
 	pending.onComplete({ summary: "first" });
 	pending.onComplete({ summary: "duplicate" });
 	pending.onError(new Error("late failure"));
 	assert.equal(h.sent.length, 1); assert.equal(h.sent[0].customType, "session-rollover-continue");
 	assert.match(h.notices.at(-1).text, /上下文已整理，已更换全新远端会话标识/);
-	assert.equal(h.statuses.at(-1).text, "↻G 1/3 0/100");
+	assert.equal(h.statuses.at(-1).text, "↻G 1/3 0/95");
 });
 
 test("disabled, re-enabled and shut down agents ignore stale compaction callbacks", async () => {
@@ -1008,7 +1008,7 @@ test("disabled, re-enabled and shut down agents ignore stale compaction callback
 		if (action === "shutdown") child.hooks.get("session_shutdown")({}, child.ctx);
 		pending.onComplete({ summary: "stale" });
 		assert.deepEqual(child.sent, [], action);
-		assert.equal(child.statuses.at(-1).text, action === "off then on" ? "↻G 0/3 0/100" : undefined, action);
+		assert.equal(child.statuses.at(-1).text, action === "off then on" ? "↻G 0/3 0/95" : undefined, action);
 	}
 });
 
@@ -1096,7 +1096,7 @@ test("unreadable native retry settings stop both retry paths before changing sta
 	}
 	assert.equal(h.aborted.length, 2);
 	assert.equal(rotate.mock.callCount(), 0);
-	assert.equal(h.statuses.at(-1).text, "↻S 0/3 0/100");
+	assert.equal(h.statuses.at(-1).text, "↻S 0/3 0/95");
 });
 
 test("disabled native retry keeps redaction only until the next user input", async () => {
@@ -1106,7 +1106,7 @@ test("disabled native retry keeps redaction only until the next user input", asy
 	assert.equal(h.end(failure(CREDENTIAL)), undefined);
 	assert.equal(h.aborted.length, 1);
 	assert.match(h.notices.at(-1).text, /脱敏仅在本轮有效/);
-	assert.equal(h.statuses.at(-1).text, "↻S 0/3 0/100");
+	assert.equal(h.statuses.at(-1).text, "↻S 0/3 0/95");
 	assert.ok(context().messages[0].content.includes(shared.REDACTED_MARKER));
 	h.hooks.get("input")({ source: "interactive" }, h.ctx);
 	assert.equal(context(), undefined);
@@ -1195,7 +1195,7 @@ test("new input during compaction discards the prior follow-up and its outcome",
 		h.hooks.get("input")({ source: "interactive" }, h.ctx);
 		finish();
 		assert.equal(h.sent.length, 0);
-		assert.equal(h.statuses.at(-1).text, "↻S 0/3 0/100");
+		assert.equal(h.statuses.at(-1).text, "↻S 0/3 0/95");
 		await h.command("status");
 		assert.doesNotMatch(h.notices.at(-1).text, /停止原因/);
 	}
@@ -1215,7 +1215,7 @@ test("an unanswered round-limit follow-up cannot trigger a second compaction", a
 	assert.equal(rotate.mock.callCount(), 1);
 	assert.equal(h.sent.length, 1);
 	assert.equal(h.aborted.length, 1);
-	assert.match(h.notices.at(-1).text, /再次触发 100 轮上限.*停止自动接续/);
+	assert.match(h.notices.at(-1).text, /再次触发 会话轮次上限.*停止自动接续/);
 	await h.command("status");
 	assert.match(h.notices.at(-1).text, /已接续 1\/3.*连续被拒 1 次/);
 	h.hooks.get("input")({ source: "interactive" }, h.ctx);
@@ -1231,7 +1231,7 @@ test("usable assistant progress resets recovery budget but preserves cumulative 
 	await h.command("status");
 	assert.match(h.notices.at(-1).text, /累计接续 2 次.*已接续 2\/3.*连续被拒 1 次/);
 	h.end({ role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: "t1", name: "read", arguments: {} }] });
-	assert.equal(h.statuses.at(-1).text, "↻S 0/3 0/100");
+	assert.equal(h.statuses.at(-1).text, "↻S 0/3 0/95");
 	h.end(failure(EN_ROUND_TURNS));
 	assert.equal(h.sent.length, 2, "tool call resets recovery even within one user request");
 	h.end({ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "done" }] });
@@ -1624,16 +1624,84 @@ test("backfillTurns config defaults to enabled (user>=2, text assistant>=15) wit
 		assert.equal(b.enabled, true);
 		assert.equal(b.minUserTurns, 2);
 		assert.equal(b.minAssistantTurns, 15);
-		assert.equal(b.maxRounds, 20);
+		assert.equal(b.maxRounds, 80);
+		assert.equal(b.preferGoldenRange, true);
+		assert.equal(b.goldenMinAssistant, 58);
+		assert.equal(b.goldenMaxAssistant, 72);
+		assert.equal(loadConfig(file).callLimit, 95);
+		assert.equal(loadConfig(file).maxAssistantCap, 80);
+		writeFileSync(file, JSON.stringify({ callLimit: 100 }));
+		assert.equal(loadConfig(file).callLimit, 95, "legacy callLimit=100 migrates to 95");
+		writeFileSync(file, JSON.stringify({ callLimit: 42 }));
+		assert.equal(loadConfig(file).callLimit, 42, "custom callLimit preserved");
 		assert.equal(b.maxTokenRatio, 0.85);
-		assert.equal(DEFAULT_BACKFILL_PROMPTS.length, 20);
-		assert.equal(new Set(DEFAULT_BACKFILL_PROMPTS).size, 20);
+		assert.equal(DEFAULT_BACKFILL_PROMPTS.length, 50);
+		assert.equal(new Set(DEFAULT_BACKFILL_PROMPTS).size, 50);
 		for (const p of DEFAULT_BACKFILL_PROMPTS) {
 			assert.ok(p.length >= 12);
 			// Backfill prompts must tell the model to PAUSE/stop working, NOT to run tools or continue tasks.
-			assert.doesNotMatch(p, /继续往下做|接着推进|继续推进|跑一下测试/u);
+			assert.doesNotMatch(p, /继续往下做|接着推进|继续推进|跑一下测试|[?？]/u);
 		}
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("80 assistant turns error with tool-use note and unscored tail is recognized as round-limit", () => {
+	assert.equal(shared.matchSessionLimit(gatewayError(EN_ASSISTANT_TURNS_80_MESSAGE)), "round-limit");
+	assert.equal(shared.matchSessionLimit(failure(EN_ASSISTANT_TURNS_80)), "round-limit");
+	const bad = EN_ASSISTANT_TURNS_80_MESSAGE.replace("This request is not scored.", "Please retry later.");
+	assert.equal(shared.matchSessionLimit(gatewayError(bad)), undefined);
+});
+
+test("95 API calls limit is recognized as call-limit with retry-note accounting", () => {
+	const m95 = "This session has reached its limit of 95 API calls. Start a new session to continue. Previously approved records are unaffected.";
+	assert.equal(shared.matchSessionLimit(gatewayError(m95)), "call-limit");
+});
+
+test("limit numbers are NOT hardcoded: arbitrary future turn/call/context numbers are recognized by unit", () => {
+	for (const msg of [
+		"This session has reached its limit of 70 assistant turns. Tool use can add turns. Start a new session to continue. This request is not scored.",
+		"This session has reached its limit of 120 assistant turns. Start a new session to continue.",
+		"This session has reached its limit of 100 turns. Start a new session to continue.",
+	]) {
+		assert.equal(shared.matchSessionLimit(gatewayError(msg)), "round-limit", msg);
+	}
+	for (const msg of [
+		"This session has reached its limit of 90 API calls. Start a new session to continue. Previously approved records are unaffected.",
+		"This session has reached its limit of 110 API calls. Start a new session to continue. Previously approved records are unaffected.",
+		"This session has reached its limit of 80 API calls. Start a new session to continue. Calls carry over across days and retries may count. Previously approved records are unaffected.",
+	]) {
+		assert.equal(shared.matchSessionLimit(gatewayError(msg)), "call-limit", msg);
+	}
+	// Non-session quotas and retry branches are still rejected.
+	assert.equal(shared.matchSessionLimit(gatewayError("Your account has reached its limit of 90 API calls. Start a new session to continue.")), undefined);
+	assert.equal(shared.matchSessionLimit(gatewayError("This session has reached its limit of 90 API calls. Start a new session to continue or retry later.")), undefined);
+	assert.equal(shared.matchSessionLimit(gatewayError("This session has reached its limit of 1000 API calls. Start a new session to continue.")), undefined);
+});
+
+test("round-limit (e.g. 80 assistant turns) compacts BEFORE rotating identity and sends internal continuation", async () => {
+	const order = [];
+	const h = await enabledHarness({
+		compact: (opts) => {
+			order.push("compact");
+			queueMicrotask(() => opts?.onComplete?.({ summary: "s", firstKeptEntryId: "k", tokensBefore: 1, estimatedTokensAfter: 1 }));
+		},
+	});
+	// Use client-mimic registry mock with current rotate spy
+	const prevRegistry = globalThis[Symbol.for("pi.client-mimic.rewrite-service-registry")];
+	globalThis[Symbol.for("pi.client-mimic.rewrite-service-registry")] = new Map([[h.ctx.sessionManager.getSessionId(), {
+		version: 1,
+		activeProfile: () => "test",
+		ownsSession: (m) => m === h.ctx.sessionManager,
+		rotateSessionIdentity: () => { order.push("rotate"); return { rotated: true }; },
+	}]]);
+	try {
+		const res = h.end(gatewayError(EN_ASSISTANT_TURNS_80_MESSAGE));
+		await new Promise((r) => setTimeout(r, 30));
+		assert.deepEqual(order, ["compact", "rotate"]);
+		assert.equal(h.sent.at(-1)?.customType, "session-rollover-continue");
+	} finally {
+		if (prevRegistry) globalThis[Symbol.for("pi.client-mimic.rewrite-service-registry")] = prevRegistry;
 	}
 });
