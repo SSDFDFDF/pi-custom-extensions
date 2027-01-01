@@ -47,7 +47,8 @@ const CONTEXT_LIMIT_PATTERN = /^(?:当前|本|该)会话的?上下文(?:已?接�
 // followed by an explicit instruction to start a new session (never retry later).
 const EN_SUBJECT = String.raw`(?:(?:this|the)\s+(?:current\s+)?|current\s+)session`;
 const EN_VERB = String.raw`(?:has\s+(?:already\s+|now\s+)?)?(?:reached|exceeded|hit)`;
-const EN_APPROACH = String.raw`(?:is\s+(?:now\s+)?(?:approaching|near|close\s+to)|${EN_VERB})`;
+// Some gateways combine reached and close-to in a single context-limit clause.
+const EN_APPROACH = String.raw`(?:is\s+(?:now\s+)?(?:approaching|near|close\s+to)|${EN_VERB}(?:\s+or\s+is\s+close\s+to)?)`;
 const EN_NEW_SESSION = String.raw`(?:please\s+|directly\s+)*(?:start|open|create)\s+(?:a\s+)?new\s+session(?:\s+to\s+continue(?:\s+(?:the\s+)?(?:task|conversation|work))?)?`;
 const EN_REASSURANCE = String.raw`(?:previously\s+approved\s+records\s+are\s+unaffected|previous(?:ly)?\s+(?:approved\s+)?(?:records|rounds?|messages?|history)\s+(?:are\s+)?(?:unaffected|preserved|retained)|completed\s+turns?\s+(?:will\s+still\s+count|still\s+count)(?:\s+toward\s+your\s+pass\s+rate)?)`;
 const EN_ROUND_LIMIT = new RegExp(String.raw`^${EN_SUBJECT}\s+${EN_VERB}\s+(?:its\s+|the\s+)?(?:limit\s+of\s+)?100[\s-]*(?:rounds?|turns?)(?:\s+(?:limit|cap))?$`, "i");
