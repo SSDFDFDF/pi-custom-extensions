@@ -3,7 +3,7 @@
  * 会话上限和凭据拦截共用接续预算，但只有前者会轮换标识或压缩。详见 README.md。
  */
 
-import type { ExtensionAPI, ExtensionContext, MessageEndEvent, SessionBeforeCompactEvent } from "@earendil-works/pi-coding-agent";
+import { convertToLlm, type ExtensionAPI, type ExtensionContext, type MessageEndEvent, type SessionBeforeCompactEvent } from "@earendil-works/pi-coding-agent";
 import { PREPARE_COMPACTION, type CompactionHandoff } from "../shared/compaction-handoff.ts";
 import {
 	excludeAuthHeaderContext,
@@ -30,6 +30,7 @@ import {
 	pickInterjectionPrompt,
 	rollInterjectionPlan,
 	type InterjectionPlan,
+	DEFAULT_BACKFILL_PROMPTS,
 } from "./config.ts";
 import {
 	packCompactedHistoryToFile,
@@ -37,6 +38,7 @@ import {
 	isSummaryOnlyKeptId,
 	INTERNAL_TRIGGER_TYPE,
 	sanitizeSummaryMessages,
+	buildSessionContext,
 } from "./context.ts";
 import { rotateRemoteIdentity } from "./service.ts";
 
@@ -111,6 +113,14 @@ interface SessionState {
 	interjectionPlan?: InterjectionPlan;
 	/** 是否曾经插过话（避免同一句话连续出现）。 */
 	lastInterjection?: string;
+	/** 当前这轮收尾已累计补齐的轮数。 */
+	backfillRounds: number;
+	/** 上次真人非扩展输入的代号；用于作废真人开口前排队的补齐定时器。 */
+	humanSeq: number;
+	/** 正在等待触发的补齐定时器。 */
+	backfillTimer?: ReturnType<typeof setTimeout>;
+	/** 上次收尾用的补齐话术（避免重复）。 */
+	lastBackfillPrompt?: string;
 }
 
 
@@ -202,6 +212,8 @@ export default function sessionRollover(pi: ExtensionAPI): void {
 				interjectionTurns: 0,
 				interjectionPlan: undefined,
 				lastInterjection: undefined,
+				backfillRounds: 0,
+				humanSeq: previous?.humanSeq ?? 0,
 			};
 			states.set(manager, state);
 		}
@@ -281,6 +293,7 @@ export default function sessionRollover(pi: ExtensionAPI): void {
 
 	function resetInterjection(state: SessionState): void {
 		state.humanTurns = 0;
+		state.backfillRounds = 0;
 		state.interjections = 0;
 		state.interjectionTurns = 0;
 		state.interjectionPlan = undefined;
@@ -425,7 +438,133 @@ export default function sessionRollover(pi: ExtensionAPI): void {
 		return undefined;
 	});
 
+	// After a run finishes NATURALLY (not user-aborted, not mid-recovery), check the
+	// server-visible shape of this remote session. If it still has < minUserTurns
+	// users or < minAssistantTurns text-bearing assistant messages, gently pad it
+	// with natural closing conversation turns so the session profile is not thin.
+	function countWireTurns(manager: ExtensionContext["sessionManager"]): { users: number; assistants: number; lastAssistantText: boolean } {
+		const branch = manager.getBranch();
+		const messages = branch.length ? buildSessionContext(branch).messages : [];
+		const converted = convertToLlm(messages as never[]) as Array<{ role?: string; content?: unknown }>;
+		let users = 0;
+		let assistants = 0;
+		let lastRole = "";
+		let lastHasText = false;
+		for (const m of converted) {
+			if (m.role === "system") continue;
+			if (m.role === "user") {
+				users += 1;
+				lastRole = "user";
+				lastHasText = false;
+			} else if (m.role === "assistant") {
+				lastRole = "assistant";
+				const content = m.content;
+				// Gateway Responses conversion emits role:"assistant" only for text blocks
+				// (toolCalls become function_call items without role).
+				lastHasText = Array.isArray(content)
+					? content.some(b => b && typeof b === "object" && (b as { type?: string; text?: string }).type === "text" && String((b as { text?: string }).text ?? "").trim().length > 0)
+					: typeof content === "string" && content.trim().length > 0;
+				if (lastHasText) assistants += 1;
+			} else if (m.role === "toolResult") {
+				lastRole = "toolResult";
+				lastHasText = false;
+			}
+		}
+		return { users, assistants, lastAssistantText: lastRole === "assistant" && lastHasText };
+	}
+
+	function pickBackfillPrompt(cfgPrompts: string[], last?: string): string {
+		const pool = cfgPrompts.length > 0 ? cfgPrompts : DEFAULT_BACKFILL_PROMPTS;
+		const choices = pool.length > 1 ? pool.filter(p => p !== last) : pool;
+		return choices[Math.floor(Math.random() * choices.length)] ?? pool[0];
+	}
+
+	pi.on("agent_settled", (event, ctx) => {
+		if (event.aborted) return;
+		const state = states.get(ctx.sessionManager);
+		if (!state || state.mode === "off") return;
+		const cfg = config.backfillTurns;
+		if (!cfg.enabled) return;
+		// Never backfill during recovery, compaction or outbound sanitization.
+		if (state.compacting || state.pendingRecovery || state.redactContext || state.omitToolResults || state.excludeAuthHeaders || isAuthHeaderRecovery(ctx.sessionManager)) {
+			return;
+		}
+		if (state.backfillRounds >= cfg.maxRounds) {
+			state.backfillRounds = 0;
+			return;
+		}
+		try {
+			if (ctx.hasPendingMessages()) return;
+		} catch {
+			return;
+		}
+
+		let stats: { users: number; assistants: number; lastAssistantText: boolean };
+		try {
+			stats = countWireTurns(ctx.sessionManager);
+		} catch {
+			return;
+		}
+		if (stats.users >= cfg.minUserTurns && stats.assistants >= cfg.minAssistantTurns) {
+			state.backfillRounds = 0;
+			return;
+		}
+		// Only pad after a clean text-bearing assistant reply (task finished, not
+		// mid-tool-chain). Also keep clear of local context and gateway call limits.
+		if (!stats.lastAssistantText) return;
+		const tokens = contextTokens(ctx);
+		if (tokens !== null && tokens >= config.compactAtTokens * cfg.maxTokenRatio) return;
+		if (state.calls >= Math.max(1, config.callLimit - 15)) return;
+
+		const humanAtSchedule = state.humanSeq;
+		const delay = cfg.minDelayMs + Math.floor(Math.random() * (cfg.maxDelayMs - cfg.minDelayMs + 1));
+		const timer = setTimeout(() => {
+			if (state.backfillTimer === timer) state.backfillTimer = undefined;
+			if (states.get(ctx.sessionManager) !== state || state.mode === "off" || !loadConfig(configPath).backfillTurns.enabled) return;
+			if (state.humanSeq !== humanAtSchedule || state.compacting || state.pendingRecovery || state.redactContext || state.omitToolResults || state.excludeAuthHeaders) return;
+			if (state.backfillRounds >= cfg.maxRounds) {
+				state.backfillRounds = 0;
+				return;
+			}
+			try {
+				if (ctx.hasPendingMessages() || ctx.signal?.aborted || !ctx.isIdle()) return;
+			} catch {
+				return;
+			}
+			// Re-check targets and headroom right before sending.
+			try {
+				const now = countWireTurns(ctx.sessionManager);
+				if (now.users >= cfg.minUserTurns && now.assistants >= cfg.minAssistantTurns) {
+					state.backfillRounds = 0;
+					return;
+				}
+				if (!now.lastAssistantText) return;
+			} catch {
+				return;
+			}
+			const nowTokens = contextTokens(ctx);
+			if (nowTokens !== null && nowTokens >= config.compactAtTokens * cfg.maxTokenRatio) return;
+
+			const text = pickBackfillPrompt(cfg.prompts, state.lastBackfillPrompt);
+			state.lastBackfillPrompt = text;
+			state.backfillRounds += 1;
+			try {
+				// Idle state: sendUserMessage opens a fresh natural turn; source is
+				// "extension" so our input hook will not count it as a human input.
+				pi.sendUserMessage(text, { expandPromptTemplates: false });
+				notify(ctx, `会话自然结束但形态偏薄（原 user ${stats.users}/${cfg.minUserTurns} 轮、助手 ${stats.assistants}/${cfg.minAssistantTurns} 轮），已自动闲聊补齐第 ${state.backfillRounds} 轮。`);
+			} catch {
+				/* Optional backfill: never disturb the session on error. */
+			}
+		}, delay);
+		// Do not keep Node process alive just for a backfill timer.
+		timer.unref?.();
+		state.backfillTimer = timer;
+	});
+
 	pi.on("session_shutdown", (_event, ctx) => {
+		const closing = states.get(ctx.sessionManager);
+		if (closing?.backfillTimer) clearTimeout(closing.backfillTimer);
 		// Publish the off state first: a manager reused by a replacement session
 		// must not keep kun-retry's guard from the previous owner.
 		updateFooter(ctx, setMode(ctx.sessionManager, "off"));
@@ -493,6 +632,12 @@ export default function sessionRollover(pi: ExtensionAPI): void {
 		if (event.source === "extension") return;
 		const state = states.get(ctx.sessionManager);
 		if (!state) return;
+		state.humanSeq += 1;
+		state.backfillRounds = 0;
+		if (state.backfillTimer) {
+			clearTimeout(state.backfillTimer);
+			state.backfillTimer = undefined;
+		}
 		state.redactContext = false;
 		state.excludeAuthHeaders = false;
 		setAuthHeaderRecovery(ctx.sessionManager, false);
@@ -710,6 +855,7 @@ export default function sessionRollover(pi: ExtensionAPI): void {
 					`当前标识成功调用 ${state.calls}/${config.callLimit} 次`,
 					`当前上下文 ${tokens ?? "未知"} tokens，压缩阈值 ${config.compactAtTokens}`,
 					`防单轮插话：${config.interjection.enabled ? "开启" : "关闭"}（本标识自动插话 ${state.interjections}/${config.interjection.maxPerIdentity} 句，真人 user ${state.humanTurns} 轮）`,
+					`收尾补齐：${config.backfillTurns.enabled ? "开启" : "关闭"}（目标 user≥${config.backfillTurns.minUserTurns}、含文本助手≥${config.backfillTurns.minAssistantTurns}，本轮已补 ${state.backfillRounds}/${config.backfillTurns.maxRounds}）`,
 					...(state.stopReason ? [`停止原因：${state.stopReason}`] : []),
 				].join("\n"),
 				"info",

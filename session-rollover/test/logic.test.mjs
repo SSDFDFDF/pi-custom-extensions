@@ -1612,3 +1612,28 @@ test("/rollover status reports interjection state", async () => {
 	await h.command("status");
 	assert.ok(h.notices.some(n => n.text.includes("防单轮插话：开启")), "status shows interjection line");
 });
+
+
+test("backfillTurns config defaults to enabled (user>=2, text assistant>=15) with sane caps", async () => {
+	const { loadConfig, DEFAULT_BACKFILL_PROMPTS } = await jiti.import("../config.ts");
+	const dir = mkdtempSync(join(tmpdir(), "bf-cfg-"));
+	try {
+		const file = join(dir, "session-rollover.config.json");
+		writeFileSync(file, "{}");
+		const b = loadConfig(file).backfillTurns;
+		assert.equal(b.enabled, true);
+		assert.equal(b.minUserTurns, 2);
+		assert.equal(b.minAssistantTurns, 15);
+		assert.equal(b.maxRounds, 20);
+		assert.equal(b.maxTokenRatio, 0.85);
+		assert.equal(DEFAULT_BACKFILL_PROMPTS.length, 20);
+		assert.equal(new Set(DEFAULT_BACKFILL_PROMPTS).size, 20);
+		for (const p of DEFAULT_BACKFILL_PROMPTS) {
+			assert.ok(p.length >= 12);
+			// Backfill prompts must tell the model to PAUSE/stop working, NOT to run tools or continue tasks.
+			assert.doesNotMatch(p, /继续往下做|接着推进|继续推进|跑一下测试/u);
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

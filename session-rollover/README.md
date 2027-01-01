@@ -150,6 +150,21 @@ This session was stopped because it may contain confidential or restricted sensi
 - 手动 `/compact` **不拦截**（尊重用户主动操作）；手动压缩后摘要外壳同样会在出站时洗成普通背景文本，并保留其原切点尾部。
 - 关闭 rollover（`/rollover off` 或全局关闭）后，自动压缩拦截立即停止，不需要重载。
 
+### 收尾补齐：会话自然结束后把轮数补到安全形态（`backfillTurns`）
+
+背景：有些短任务你只发了 1 句指令，模型不到 15 轮就正常做完了（没撞上限，直接 `stop` 结束）。这个会话没出过事，但服务端看到的形态很单薄：只有 1 个 `user`、不到 15 个 `role: "assistant"`。开启 `backfillTurns`（默认开启）后：
+
+- 当一轮任务**自然结束**（`agent_settled` 且非用户 Esc 中断）时，检查当前上下文转换成线上消息后的 `user` 数量和**含非空文本块的 `assistant` 消息**数量（Responses API 里工具调用是 `function_call` 不带 `role`，只有文本块算 `role: "assistant"`）。
+- 若 `user < minUserTurns`（默认 2）或含文本助手消息 `< minAssistantTurns`（默认 15），在 **1.2～3.5 秒随机间隔**后自动补一句**自然收尾对话**（专用 20 句收尾话术池，明确“这次先到这里、不用继续改、我晚点自己看”，所以模型收到后只会简短回复一句并 `stop`，**不会继续改代码、不会调工具**），如此往复直到两个指标都达标。
+- **真人优先**：只要用户敲了新输入（`input` 来源非 extension），立即清掉排队中的补齐定时器并重置轮数。
+- **绝不凑数撞上限**：
+  - 上下文 tokens 达到 `compactAtTokens × maxTokenRatio`（默认 240K × 0.85 = 20.4 万）时停止补齐；
+  - 当前标识成功调用数达到 `callLimit - 15`（默认 ≥85 次）时停止补齐；
+  - 正在压缩、处于任何恢复链（`pendingRecovery`）、正在做凭据/认证头/封停清理时不补齐；
+  - 最后一条不是干净的助手文本回复时不补齐；
+  - 单次收尾最多补 `maxRounds`（默认 20）轮，硬封顶防死循环。
+- 补齐消息通过 `pi.sendUserMessage` 发送（`source: "extension"`），落盘与线上均为原生 `role: "user"`，不触发 `input` 重预算逻辑。
+
 ## 终止条件
 
 - 压缩后触发接续（包括没有历史可压缩时直接换标识触发）却未收到有效回复，又命中同类上限，例如再次收到 `100 turns`，则保留原始错误并停止，不再重复压缩。此时即使页脚只显示 `1/3`，也不会把错误交给 `kun-retry` 继续重试。
@@ -194,6 +209,16 @@ This session was stopped because it may contain confidential or restricted sensi
     "maxTokens": 160000,
     "chance": 1,
     "maxPerIdentity": 1,
+    "prompts": []
+  },
+  "backfillTurns": {
+    "enabled": true,
+    "minUserTurns": 2,
+    "minAssistantTurns": 15,
+    "maxRounds": 20,
+    "minDelayMs": 1200,
+    "maxDelayMs": 3500,
+    "maxTokenRatio": 0.85,
     "prompts": []
   },
   "notify": true

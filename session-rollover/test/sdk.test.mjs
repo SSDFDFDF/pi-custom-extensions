@@ -5,7 +5,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { createJiti } from "jiti";
 import { assistant, bounded, deferred, model, offlineSdk } from "../../stream-tail-guard/test/_runtime.mjs";
-import { AUTH_HEADER, CALL, CONTEXT, CREDENTIAL, EN_CALL, EN_CALL_ACCOUNTING, EN_CONTEXT, EN_ROUND_TURNS, PROVIDER, ROUND, SENSITIVE_SESSION_STOPPED, SESSION_STOPPED } from "./_errors.mjs";
+import { AUTH_HEADER, CALL, CONTEXT, CREDENTIAL, EN_CALL, EN_CALL_ACCOUNTING, EN_CONTEXT, EN_CONTEXT_REACHED_OR_CLOSE, EN_ROUND_TURNS, PROVIDER, ROUND, SENSITIVE_SESSION_STOPPED, SESSION_STOPPED } from "./_errors.mjs";
 
 const { canAbortRequest } = await createJiti(import.meta.url).import("../../shared/request-control.ts");
 const root = fileURLToPath(new URL("../../", import.meta.url));
@@ -185,6 +185,7 @@ test("offline Pi SDK: rotate → compact when reached → continue", async (t) =
 			const errors = [
 				ROUND, ROUND.replace("已达 100 轮上限，", "已达到100轮上限, "),
 				CALL.replace("100 次", "100次"), CONTEXT.replace("250K", "250k"), EN_CONTEXT,
+				EN_CONTEXT_REACHED_OR_CLOSE,
 			];
 			const identities = new Set();
 			for (const error of errors) {
@@ -973,6 +974,37 @@ test("offline Pi SDK: rotate → compact when reached → continue", async (t) =
 		const nonCustomUsers = rawMsgs.filter((m) => m.role === "user").length;
 		assert.equal(nonCustomUsers, 1, "disabled -> still only 1 real user turn");
 		assert.equal(rawMsgs.filter((m) => m.role === "user").length, 1, "disabled -> no extra user entries");
+	});
+
+
+	await t.test("idle backfill pads a short 1-user session to >=2 users and >=15 text-bearing assistant turns, then stops", async (st) => {
+		config(guard, {
+			globalEnabled: true,
+			interjection: { enabled: false }, // disable mid-run interjection to isolate backfill
+			backfillTurns: { enabled: true, minUserTurns: 2, minAssistantTurns: 15, maxRounds: 20, minDelayMs: 20, maxDelayMs: 50, maxTokenRatio: 0.85, prompts: ["这次先到这里不用继续，我看看结果再说。"] },
+		});
+		st.after(() => config(guard, {}));
+		const p = await open(st, sdk, [guard]);
+		await p.prompt("这是一个会立刻结束的短任务");
+		// Initial prompt yields 1 text-bearing assistant message. Backfill should add 14 more, reaching 15.
+		await until(() => {
+			if (!p.session.isIdle || p.turns().length < 15) return false;
+			const msgs = p.session.agent.state.messages.filter((m) => m.role === "assistant" && m.content?.some((b) => b.type === "text" && b.text.trim()));
+			return msgs.length >= 15;
+		}, "backfill reaches >=15 text-bearing assistant turns", 10_000);
+
+		// Give a little grace period to verify it STOPS once targets are met (does not loop forever).
+		await new Promise((r) => setTimeout(r, 300));
+		const entries = p.manager.getEntries().filter((e) => e.message);
+		const users = entries.filter((e) => e.message.role === "user");
+		const textAssistants = entries.filter((e) => e.message.role === "assistant" && e.message.content?.some((b) => b.type === "text" && b.text.trim()));
+		assert.equal(users.length, 15, "1 real user + 14 backfill user prompts = 15 user messages");
+		assert.equal(textAssistants.length, 15, "exactly 15 text-bearing assistant messages after backfill completes");
+		// The 15th request ran BEFORE its own reply was generated, so it carried 14 prior assistant replies;
+		// after the 15th reply lands, the session context holds 15 role:"assistant" turns and 15 role:"user" turns.
+		const prevRoles = (p.turns().at(-1).context.messages ?? p.turns().at(-1).context).map((m) => m.role);
+		assert.ok(prevRoles.filter((r) => r === "assistant").length >= 14, "14 prior assistant turns went into the final backfill request");
+		assert.ok(prevRoles.filter((r) => r === "user").length >= 15, "15 user turns (1 real + 14 backfill) were visible on the wire");
 	});
 
 });

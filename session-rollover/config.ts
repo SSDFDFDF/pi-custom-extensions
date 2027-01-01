@@ -27,6 +27,23 @@ interface RolloverConfig {
 		maxPerIdentity: number;
 		prompts: string[];
 	};
+	/** 收尾补齐：会话自然结束但 user/助手轮数不足时，自动闲聊补齐到安全形态。 */
+	backfillTurns: {
+		enabled: boolean;
+		/** 最少 user 轮数（默认 2）。 */
+		minUserTurns: number;
+		/** 最少含文本的 assistant 消息轮数（默认 15）。 */
+		minAssistantTurns: number;
+		/** 单次补齐最多追加的轮数硬上限，防死循环。 */
+		maxRounds: number;
+		/** 每次插话之间的随机间隔毫秒区间（模拟真人隔一会儿回话）。 */
+		minDelayMs: number;
+		maxDelayMs: number;
+		/** 上下文 token 超过 compactAtTokens 的这个比例时不再补齐，避免凑数撞上限。 */
+		maxTokenRatio: number;
+		/** 候选收尾话术；留空使用内置收尾池。 */
+		prompts: string[];
+	};
 	/** 是否在 UI 上提示每一次轮换。 */
 	notify: boolean;
 }
@@ -46,6 +63,16 @@ export const DEFAULT_CONFIG: Readonly<RolloverConfig> = {
 		maxTokens: 160_000,
 		chance: 1,
 		maxPerIdentity: 1,
+		prompts: [],
+	},
+	backfillTurns: {
+		enabled: true,
+		minUserTurns: 2,
+		minAssistantTurns: 15,
+		maxRounds: 20,
+		minDelayMs: 1200,
+		maxDelayMs: 3500,
+		maxTokenRatio: 0.85,
 		prompts: [],
 	},
 	notify: true,
@@ -81,6 +108,29 @@ export function pickInterjectionPrompt(cfg: RolloverConfig["interjection"], last
 	const choices = pool.length > 1 ? pool.filter(p => p !== lastPrompt) : pool;
 	return choices[Math.floor(Math.random() * choices.length)] ?? pool[0];
 }
+
+export const DEFAULT_BACKFILL_PROMPTS: readonly string[] = [
+	"好，这次的进展我收到了，你先停在这里不用继续改，后面还有安排我再跟你说。",
+	"行，这次先做到这里就可以了，具体效果我晚点自己看一看，你不用接着动。",
+	"明白了，我这边对一下刚才的结果，你先歇一下，不用继续往下执行新的改动。",
+	"可以，这部分先告一段落，我看看还有哪里需要补充，有下一步我再告诉你。",
+	"收到，成果先保留现在这样，暂时不用再改别的文件，等我下一步通知就行。",
+	"好的，今天先推进到这里，剩下的小问题我回头整理一下再找你处理。",
+	"嗯，这次的结果可以，先不用再接着跑了，我先拿这个版本试一下。",
+	"行，先存成现在这个样子吧，后面要调整的话我重新跟你说具体要改哪。",
+	"了解，这部分先不用继续深入了，我先理解一下现在的逻辑，有问题再问你。",
+	"辛苦了，这一轮先到这儿，你不用再开新的工具任务，我看完结果再跟你对接。",
+	"可以了，先停在这里就行，不用再补充做什么，我这边先验收一下。",
+	"好，那这件事暂时告一段落，后面有别的想法或者新需求我再单独找你。",
+	"收到，先维持现在这个状态不要动，我需要确认一下别的地方有没有受影响。",
+	"嗯，先这样吧，这次就到这里，后面需要继续的时候我直接跟你说下一步。",
+	"没问题，这次处理得挺清楚，你先不用再操作了，我过段时间再看看要不要优化。",
+	"行，结果我看到了，先不用额外做什么，保持现状等我后续消息。",
+	"好嘞，今天先弄这么多，你把现在的状态稳住就行，不用再主动扩展别的工作。",
+	"可以，先不用继续了，我这边要先把眼前的环境复原一下，过会儿有事再喊你。",
+	"谢谢，这轮辛苦了，先不用再跑命令了，我们这一步就先收尾放在这里。",
+	"好，那就先停在这个节点，后续如果有调整我再把具体要求发给你。",
+];
 
 export const DEFAULT_INTERJECTION_PROMPTS: readonly string[] = [
 	// 随口承接：长度适中，语气自然
@@ -201,6 +251,29 @@ function loadInterjection(value: unknown): RolloverConfig["interjection"] {
 	};
 }
 
+function loadBackfillTurns(value: unknown): RolloverConfig["backfillTurns"] {
+	const d = DEFAULT_CONFIG.backfillTurns;
+	const raw = value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+	const ratioNum = Number(raw.maxTokenRatio);
+	const maxTokenRatio = Number.isFinite(ratioNum) && ratioNum > 0 && ratioNum <= 1 ? ratioNum : d.maxTokenRatio;
+	const minDelayMs = positiveInt(raw.minDelayMs, d.minDelayMs);
+	const maxDelayMs = Math.max(minDelayMs, positiveInt(raw.maxDelayMs, d.maxDelayMs));
+	const minUserTurns = positiveInt(raw.minUserTurns, d.minUserTurns);
+	const minAssistantTurns = positiveInt(raw.minAssistantTurns, d.minAssistantTurns);
+	return {
+		enabled: raw.enabled !== false,
+		minUserTurns,
+		minAssistantTurns,
+		maxRounds: positiveInt(raw.maxRounds, d.maxRounds),
+		minDelayMs,
+		maxDelayMs,
+		maxTokenRatio,
+		prompts: Array.isArray(raw.prompts)
+			? raw.prompts.filter((p): p is string => typeof p === "string" && p.trim().length > 0).map(p => p.trim()).slice(0, 200)
+			: [],
+	};
+}
+
 export function loadConfig(path: string): RolloverConfig {
 	try {
 		const raw = readRawConfig(path);
@@ -212,6 +285,7 @@ export function loadConfig(path: string): RolloverConfig {
 			blockAutoCompaction: typeof raw.blockAutoCompaction === "boolean" ? raw.blockAutoCompaction : DEFAULT_CONFIG.blockAutoCompaction,
 			packCompactedHistoryToFile: typeof raw.packCompactedHistoryToFile === "boolean" ? raw.packCompactedHistoryToFile : DEFAULT_CONFIG.packCompactedHistoryToFile,
 			interjection: loadInterjection(raw.interjection),
+			backfillTurns: loadBackfillTurns(raw.backfillTurns),
 			notify: typeof raw.notify === "boolean" ? raw.notify : DEFAULT_CONFIG.notify,
 		};
 	} catch {

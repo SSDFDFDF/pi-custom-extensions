@@ -2,6 +2,7 @@ import { mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { buildSessionContext, type SessionEntry } from "@earendil-works/pi-coding-agent";
+export { buildSessionContext };
 
 /** Prefix marking a compaction whose retained history must be summary-only. */
 export const SUMMARY_ONLY_KEPT_ID_PREFIX = "rollover-summary-only-";
